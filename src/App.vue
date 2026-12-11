@@ -1,0 +1,877 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { ShieldCheck, AlertTriangle, CheckCircle2 } from 'lucide-vue-next'
+import TopWorkbenchBar from '@/components/TopWorkbenchBar.vue'
+import ProjectRail from '@/components/ProjectRail.vue'
+import EnvironmentRail from '@/components/EnvironmentRail.vue'
+import ReleaseStage from '@/components/ReleaseStage.vue'
+import AddProjectDialog from '@/components/AddProjectDialog.vue'
+import EditEnvironmentDialog from '@/components/EditEnvironmentDialog.vue'
+import ServerManagerDialog from '@/components/ServerManagerDialog.vue'
+import ConfigImportExportDialog from '@/components/ConfigImportExportDialog.vue'
+import DeployConfirmDialog from '@/components/DeployConfirmDialog.vue'
+import NotificationSettingsDialog from '@/components/NotificationSettingsDialog.vue'
+import UpdateDialog from '@/components/UpdateDialog.vue'
+import QuickSearchDialog from '@/components/QuickSearchDialog.vue'
+import Dialog from '@/components/ui/Dialog.vue'
+import Button from '@/components/ui/Button.vue'
+import { api } from '@/lib/api'
+import type {
+  AppSettings,
+  AppVersionInfo,
+  ArtifactRecord,
+  BranchInfo,
+  EnvironmentRecord,
+  ProjectRecord,
+  ServerProfile,
+  TaskLogEvent,
+  TaskRecord,
+  UpdateCheckResult,
+} from '@/types/ipc'
+import type { UnlistenFn } from '@tauri-apps/api/event'
+
+const projects = ref<ProjectRecord[]>([])
+const servers = ref<ServerProfile[]>([])
+const environmentsMap = ref<Record<string, EnvironmentRecord[]>>({})
+
+const selectedProjectId = ref<string | null>(null)
+const selectedBranchName = ref<string>('')
+const selectedEnvironmentId = ref<string | null>(null)
+const selectedArtifactId = ref<string | null>(null)
+
+const artifacts = ref<ArtifactRecord[]>([])
+const tasks = ref<TaskRecord[]>([])
+
+const branchOnline = ref<boolean | null>(null)
+const branchFetchError = ref<string | null>(null)
+const refreshingBranches = ref(false)
+const pullingBranch = ref(false)
+const inspectingRemote = ref(false)
+const taskRunning = ref(false)
+const activeTaskType = ref<'build' | 'deploy' | 'rollback' | null>(null)
+
+const logs = ref<TaskLogEvent[]>([])
+const activeTaskLabel = ref<string | null>(null)
+const lastTaskStatus = ref<string | null>(null)
+const lastTaskExitCode = ref<number | null>(null)
+
+// Dialog states
+const addProjectOpen = ref(false)
+const rescanTargetProject = ref<ProjectRecord | null>(null)
+const editEnvOpen = ref(false)
+const editingEnv = ref<EnvironmentRecord | null>(null)
+const serverManagerOpen = ref(false)
+const importExportOpen = ref(false)
+const quickSearchOpen = ref(false)
+const notificationSettingsOpen = ref(false)
+const updateDialogOpen = ref(false)
+
+const deployConfirmOpen = ref(false)
+const deployConfirmMode = ref<'deploy' | 'rollback'>('deploy')
+const pendingDeployArtifact = ref<ArtifactRecord | null>(null)
+const syncConfirmOpen = ref(false)
+
+// TOFU Host Fingerprint trust prompt
+const trustPromptOpen = ref(false)
+const trustPromptInfo = ref<{
+  serverId: string
+  serverName: string
+  keyType: string
+  fingerprint: string
+  retryAction: (() => Promise<void>) | null
+} | null>(null)
+
+const toastError = ref<string | null>(null)
+const toastSuccess = ref<string | null>(null)
+const appSettings = ref<AppSettings | null>(null)
+const versionInfo = ref<AppVersionInfo | null>(null)
+const updateCheckResult = ref<UpdateCheckResult | null>(null)
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.0')
+const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
+const systemNotificationsEnabled = computed(
+  () => appSettings.value?.system_notifications_enabled ?? true,
+)
+const wecomEnabled = computed(() => appSettings.value?.wecom_enabled ?? false)
+let toastSuccessTimer: ReturnType<typeof setTimeout> | null = null
+let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null
+
+function showSuccessToast(msg: string, durationMs = 4500) {
+  toastSuccess.value = msg
+  if (toastSuccessTimer) {
+    clearTimeout(toastSuccessTimer)
+  }
+  toastSuccessTimer = setTimeout(() => {
+    toastSuccess.value = null
+    toastSuccessTimer = null
+  }, durationMs)
+}
+
+function dismissSuccessToast() {
+  toastSuccess.value = null
+  if (toastSuccessTimer) {
+    clearTimeout(toastSuccessTimer)
+    toastSuccessTimer = null
+  }
+}
+
+function appendSystemLog(environmentId: string, stream: 'system' | 'stderr', line: string) {
+  logs.value.push({
+    task_id: 'wecom-notify',
+    environment_id: environmentId,
+    stream,
+    line,
+    timestamp: new Date().toISOString(),
+    done: false,
+    status: null,
+    exit_code: null,
+  })
+}
+
+async function notifyWecomAfterTask(params: {
+  taskType: 'deploy' | 'rollback'
+  projectId: string
+  environmentId: string
+  artifactId?: string | null
+  durationMs?: number | null
+  baseSuccessMsg: string
+}) {
+  try {
+    const res = await api.notifyWecomTaskResult({
+      taskType: params.taskType,
+      projectId: params.projectId,
+      environmentId: params.environmentId,
+      artifactId: params.artifactId ?? null,
+      durationMs: params.durationMs ?? null,
+    })
+    if (res.sent) {
+      appendSystemLog(params.environmentId, 'system', `[企微通知] ${res.message}`)
+      showSuccessToast(`${params.baseSuccessMsg} · 已推送企微通知`)
+    } else if (res.skipped && res.message) {
+      appendSystemLog(params.environmentId, 'system', `[企微通知] ${res.message}`)
+    }
+  } catch (err) {
+    const errText = String(err)
+    appendSystemLog(params.environmentId, 'stderr', `[企微通知] 发送失败: ${errText}`)
+    toastError.value = `${params.taskType === 'deploy' ? '部署' : '回滚'}已成功，但企微通知发送失败：${errText}`
+  }
+}
+
+const selectedProject = computed(
+  () => projects.value.find((p) => p.id === selectedProjectId.value) ?? null,
+)
+const currentEnvironments = computed(() =>
+  selectedProjectId.value ? (environmentsMap.value[selectedProjectId.value] ?? []) : [],
+)
+const selectedEnvironment = computed(
+  () => currentEnvironments.value.find((e) => e.id === selectedEnvironmentId.value) ?? null,
+)
+const currentBranches = computed<BranchInfo[]>(() => selectedProject.value?.last_branches ?? [])
+const selectedBranch = computed(
+  () => currentBranches.value.find((b) => b.name === selectedBranchName.value) ?? null,
+)
+const boundServer = computed(() => {
+  if (!selectedEnvironment.value?.server_id) return null
+  return servers.value.find((s) => s.id === selectedEnvironment.value?.server_id) ?? null
+})
+
+let unlistenLog: UnlistenFn | null = null
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    quickSearchOpen.value = true
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', handleGlobalKeydown)
+  unlistenLog = await api.onTaskLog((evt) => {
+    logs.value.push(evt)
+    if (evt.done) {
+      taskRunning.value = false
+      activeTaskType.value = null
+      lastTaskStatus.value = evt.status
+      lastTaskExitCode.value = evt.exit_code
+    }
+  })
+  await Promise.all([
+    loadAllData(),
+    api
+      .getAppSettings()
+      .then((s) => {
+        appSettings.value = s
+      })
+      .catch(() => {}),
+    api
+      .getAppVersionInfo()
+      .then((info) => {
+        versionInfo.value = info
+      })
+      .catch(() => {}),
+  ])
+
+  if (appSettings.value?.auto_check_updates ?? true) {
+    autoUpdateTimer = setTimeout(() => {
+      void api
+        .checkForUpdates()
+        .then((res) => {
+          updateCheckResult.value = res
+        })
+        .catch(() => {})
+    }, 1500)
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  if (toastSuccessTimer) clearTimeout(toastSuccessTimer)
+  if (autoUpdateTimer) clearTimeout(autoUpdateTimer)
+  if (unlistenLog) unlistenLog()
+})
+
+async function loadAllData() {
+  const [projList, srvList] = await Promise.all([api.listProjects(), api.listServers()])
+  projects.value = projList
+  servers.value = srvList
+
+  const map: Record<string, EnvironmentRecord[]> = {}
+  await Promise.all(
+    projList.map(async (p) => {
+      map[p.id] = await api.listEnvironments(p.id)
+    }),
+  )
+  environmentsMap.value = map
+
+  if (!selectedProjectId.value || !projList.some((p) => p.id === selectedProjectId.value)) {
+    if (projList.length > 0) {
+      await selectProject(projList[0].id)
+    } else {
+      selectedProjectId.value = null
+      selectedEnvironmentId.value = null
+      artifacts.value = []
+      tasks.value = []
+    }
+  } else {
+    await refreshCurrentEnvData()
+  }
+}
+
+function syncBranchForEnvironment(
+  proj: ProjectRecord | null | undefined,
+  env: EnvironmentRecord | null | undefined,
+) {
+  if (!proj) return
+  const target = env?.default_branch?.trim() || proj.default_branch
+  const matched = proj.last_branches.find((b) => b.name === target)
+  if (matched) {
+    selectedBranchName.value = matched.name
+  } else if (proj.last_branches.length > 0) {
+    const fallback = proj.last_branches.find((b) => b.name === proj.default_branch)
+    selectedBranchName.value = fallback?.name ?? proj.last_branches[0].name
+  } else {
+    selectedBranchName.value = target
+  }
+}
+
+async function syncLocalBranchDiffs(projectId: string) {
+  try {
+    const freshBranches = await api.readProjectBranches(projectId)
+    projects.value = projects.value.map((p) =>
+      p.id === projectId ? { ...p, last_branches: freshBranches } : p,
+    )
+  } catch {
+    // Ignore local git diff errors when directory is temporarily unavailable
+  }
+}
+
+async function selectProject(projectId: string, preferredEnvId?: string) {
+  selectedProjectId.value = projectId
+  branchOnline.value = null
+  branchFetchError.value = null
+  await syncLocalBranchDiffs(projectId)
+
+  const proj = projects.value.find((p) => p.id === projectId)
+  const envs = environmentsMap.value[projectId] ?? (await api.listEnvironments(projectId))
+  environmentsMap.value = { ...environmentsMap.value, [projectId]: envs }
+  if (preferredEnvId && envs.some((e) => e.id === preferredEnvId)) {
+    selectedEnvironmentId.value = preferredEnvId
+  } else {
+    selectedEnvironmentId.value = envs[0]?.id ?? null
+  }
+  const activeEnv = envs.find((e) => e.id === selectedEnvironmentId.value) ?? null
+  syncBranchForEnvironment(proj, activeEnv)
+  await refreshCurrentEnvData()
+}
+
+async function selectEnvironment(envId: string) {
+  selectedEnvironmentId.value = envId
+  selectedArtifactId.value = null
+  const envs = selectedProjectId.value ? (environmentsMap.value[selectedProjectId.value] ?? []) : []
+  const env = envs.find((e) => e.id === envId) ?? null
+  syncBranchForEnvironment(selectedProject.value, env)
+  await refreshCurrentEnvData()
+}
+
+async function refreshCurrentEnvData() {
+  if (!selectedProjectId.value) return
+  const envs = await api.listEnvironments(selectedProjectId.value)
+  environmentsMap.value = { ...environmentsMap.value, [selectedProjectId.value]: envs }
+
+  const [arts, tks] = await Promise.all([
+    api.listArtifacts(selectedProjectId.value, selectedEnvironmentId.value),
+    api.listTasks(selectedProjectId.value, selectedEnvironmentId.value),
+  ])
+  artifacts.value = arts
+  tasks.value = tks
+  if (!selectedArtifactId.value || !arts.some((a) => a.id === selectedArtifactId.value)) {
+    selectedArtifactId.value = arts[0]?.id ?? null
+  }
+}
+
+async function handleRefreshBranches() {
+  if (!selectedProject.value) return
+  refreshingBranches.value = true
+  toastError.value = null
+  toastSuccess.value = null
+  try {
+    const res = await api.refreshProjectBranches(selectedProject.value.id)
+    branchOnline.value = res.online
+    branchFetchError.value = res.fetch_error
+    projects.value = await api.listProjects()
+    if (res.branches.length > 0 && !res.branches.some((b) => b.name === selectedBranchName.value)) {
+      selectedBranchName.value = res.branches[0].name
+    }
+  } catch (err) {
+    toastError.value = String(err)
+  } finally {
+    refreshingBranches.value = false
+  }
+}
+
+function handleSyncBranchRequest() {
+  if (!selectedProject.value || !selectedBranch.value) return
+  if (selectedBranch.value.ahead_count > 0 || !selectedBranch.value.has_remote) {
+    syncConfirmOpen.value = true
+    return
+  }
+  executeSyncBranch()
+}
+
+async function executeSyncBranch() {
+  if (!selectedProject.value || !selectedBranchName.value) return
+  syncConfirmOpen.value = false
+  pullingBranch.value = true
+  toastError.value = null
+  toastSuccess.value = null
+  try {
+    const res = await api.syncProjectBranch(selectedProject.value.id, selectedBranchName.value)
+    branchOnline.value = true
+    branchFetchError.value = null
+    projects.value = await api.listProjects()
+    showSuccessToast(res.message)
+  } catch (err) {
+    toastError.value = String(err)
+  } finally {
+    pullingBranch.value = false
+  }
+}
+
+function openAddProject() {
+  rescanTargetProject.value = null
+  addProjectOpen.value = true
+}
+
+function openRescanProject(proj: ProjectRecord) {
+  rescanTargetProject.value = proj
+  addProjectOpen.value = true
+}
+
+async function handleProjectSaved(proj: ProjectRecord) {
+  await loadAllData()
+  await selectProject(proj.id)
+}
+
+async function handleDeleteProject(proj: ProjectRecord) {
+  await api.deleteProject(proj.id)
+  if (selectedProjectId.value === proj.id) {
+    selectedProjectId.value = null
+  }
+  await loadAllData()
+}
+
+async function handleTogglePinProject(proj: ProjectRecord) {
+  const nextPinned = !proj.pinned
+  try {
+    await api.setProjectPinned(proj.id, nextPinned)
+    projects.value = await api.listProjects()
+    showSuccessToast(
+      nextPinned ? `已置顶项目：${proj.name}` : `已取消置顶：${proj.name}`,
+      2200,
+    )
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+function openEditEnv(env: EnvironmentRecord) {
+  editingEnv.value = env
+  editEnvOpen.value = true
+}
+
+async function handleStartBuild() {
+  if (!selectedProject.value || !selectedEnvironment.value || !selectedBranch.value) return
+  toastError.value = null
+  logs.value = []
+  activeTaskLabel.value = `BUILD · ${selectedProject.value.name} (${selectedEnvironment.value.script_name}) @ ${selectedBranch.value.name} (${selectedBranch.value.short_sha})`
+  taskRunning.value = true
+  activeTaskType.value = 'build'
+  lastTaskStatus.value = null
+  lastTaskExitCode.value = null
+
+  try {
+    const [, art] = await api.startBuild(
+      selectedProject.value.id,
+      selectedEnvironment.value.id,
+      selectedBranch.value.name,
+      selectedBranch.value.commit_sha,
+    )
+    selectedArtifactId.value = art.id
+    const msg = `构建成功：${selectedProject.value.name} / ${selectedEnvironment.value.display_name} (${art.commit_short_sha})`
+    showSuccessToast(msg)
+    void api.sendSystemNotification(
+      'FE Packing 构建完成',
+      `${selectedProject.value.name} · ${selectedEnvironment.value.display_name} (${art.branch} @ ${art.commit_short_sha})`,
+    )
+  } catch (err) {
+    toastError.value = String(err)
+  } finally {
+    taskRunning.value = false
+    activeTaskType.value = null
+    await refreshCurrentEnvData()
+  }
+}
+
+function maybeHandleFingerprintError(errStr: string, retry: () => Promise<void>): boolean {
+  const marker = 'HOST_FINGERPRINT_UNVERIFIED|'
+  const idx = errStr.indexOf(marker)
+  if (idx === -1 || !boundServer.value) return false
+  const parts = errStr.slice(idx + marker.length).split('|')
+  if (parts.length < 2) return false
+  trustPromptInfo.value = {
+    serverId: boundServer.value.id,
+    serverName: `${boundServer.value.name} (${boundServer.value.host})`,
+    keyType: parts[0],
+    fingerprint: parts[1].trim(),
+    retryAction: retry,
+  }
+  trustPromptOpen.value = true
+  return true
+}
+
+async function confirmTrustAndRetry() {
+  if (!trustPromptInfo.value) return
+  const info = trustPromptInfo.value
+  await api.trustServerFingerprint(info.serverId, info.fingerprint)
+  servers.value = await api.listServers()
+  trustPromptOpen.value = false
+  if (info.retryAction) {
+    await info.retryAction()
+  }
+}
+
+async function handleInspectRemote() {
+  if (!selectedEnvironment.value) return
+  inspectingRemote.value = true
+  toastError.value = null
+  try {
+    await api.inspectRemoteState(selectedEnvironment.value.id)
+    await refreshCurrentEnvData()
+  } catch (err) {
+    const s = String(err)
+    if (!maybeHandleFingerprintError(s, handleInspectRemote)) {
+      toastError.value = s
+    }
+  } finally {
+    inspectingRemote.value = false
+  }
+}
+
+function requestDeploy(art: ArtifactRecord) {
+  pendingDeployArtifact.value = art
+  deployConfirmMode.value = 'deploy'
+  deployConfirmOpen.value = true
+}
+
+function requestRollback() {
+  deployConfirmMode.value = 'rollback'
+  deployConfirmOpen.value = true
+}
+
+async function executeConfirmedAction() {
+  if (!selectedEnvironment.value || !selectedProject.value) return
+  if (deployConfirmMode.value === 'deploy') {
+    if (!pendingDeployArtifact.value) return
+    await executeDeploy(pendingDeployArtifact.value)
+  } else {
+    await executeRollback()
+  }
+}
+
+async function executeDeploy(art: ArtifactRecord) {
+  if (!selectedEnvironment.value || !selectedProject.value) return
+  toastError.value = null
+  logs.value = []
+  activeTaskLabel.value = `DEPLOY · ${selectedProject.value.name} -> ${selectedEnvironment.value.display_name} (${art.commit_short_sha})`
+  taskRunning.value = true
+  activeTaskType.value = 'deploy'
+  lastTaskStatus.value = null
+  lastTaskExitCode.value = null
+
+  try {
+    const task = await api.startDeploy(selectedEnvironment.value.id, art.id)
+    const msg = `部署成功：${selectedProject.value.name} → ${selectedEnvironment.value.display_name} (${art.commit_short_sha})`
+    showSuccessToast(msg)
+    void api.sendSystemNotification(
+      'FE Packing 部署成功',
+      `${selectedProject.value.name} 已发布到 ${selectedEnvironment.value.display_name} (${art.commit_short_sha})`,
+    )
+    void notifyWecomAfterTask({
+      taskType: 'deploy',
+      projectId: selectedProject.value.id,
+      environmentId: selectedEnvironment.value.id,
+      artifactId: art.id,
+      durationMs: task.duration_ms,
+      baseSuccessMsg: msg,
+    })
+  } catch (err) {
+    const s = String(err)
+    if (!maybeHandleFingerprintError(s, () => executeDeploy(art))) {
+      toastError.value = s
+    }
+  } finally {
+    taskRunning.value = false
+    activeTaskType.value = null
+    await refreshCurrentEnvData()
+  }
+}
+
+async function executeRollback() {
+  if (!selectedEnvironment.value || !selectedProject.value) return
+  toastError.value = null
+  logs.value = []
+  activeTaskLabel.value = `ROLLBACK · ${selectedProject.value.name} -> ${selectedEnvironment.value.display_name}`
+  taskRunning.value = true
+  activeTaskType.value = 'rollback'
+  lastTaskStatus.value = null
+  lastTaskExitCode.value = null
+
+  try {
+    const task = await api.startRollback(selectedEnvironment.value.id)
+    const msg = `回滚成功：${selectedProject.value.name} → ${selectedEnvironment.value.display_name}`
+    showSuccessToast(msg)
+    void api.sendSystemNotification(
+      'FE Packing 回滚完成',
+      `${selectedProject.value.name} · ${selectedEnvironment.value.display_name} 已恢复上一版本`,
+    )
+    void notifyWecomAfterTask({
+      taskType: 'rollback',
+      projectId: selectedProject.value.id,
+      environmentId: selectedEnvironment.value.id,
+      durationMs: task.duration_ms,
+      baseSuccessMsg: msg,
+    })
+  } catch (err) {
+    const s = String(err)
+    if (!maybeHandleFingerprintError(s, executeRollback)) {
+      toastError.value = s
+    }
+  } finally {
+    taskRunning.value = false
+    activeTaskType.value = null
+    await refreshCurrentEnvData()
+  }
+}
+
+async function handleViewTaskLog(task: TaskRecord) {
+  const raw = await api.readTaskLog(task.id)
+  activeTaskLabel.value = `${task.task_type.toUpperCase()} · ${task.command_summary}`
+  lastTaskStatus.value = task.status
+  lastTaskExitCode.value = task.exit_code
+  logs.value = raw
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0)
+    .map((line) => ({
+      task_id: task.id,
+      environment_id: task.environment_id,
+      stream: line.includes('[stderr]') ? 'stderr' : line.includes('[stdout]') ? 'stdout' : 'system',
+      line,
+      timestamp: task.started_at,
+      done: false,
+      status: null,
+      exit_code: null,
+    }))
+}
+</script>
+
+<template>
+  <div class="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground">
+    <!-- Top Bar -->
+    <TopWorkbenchBar
+      :system-notifications-enabled="systemNotificationsEnabled"
+      :wecom-enabled="wecomEnabled"
+      :app-version="appVersion"
+      :has-update="hasAppUpdate"
+      @open-add-project="openAddProject"
+      @open-servers="serverManagerOpen = true"
+      @open-import-export="importExportOpen = true"
+      @open-quick-search="quickSearchOpen = true"
+      @open-notification-settings="notificationSettingsOpen = true"
+      @open-updates="updateDialogOpen = true"
+    />
+
+    <!-- Error Toast Banner -->
+    <div
+      v-if="toastError"
+      class="flex items-center justify-between border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"
+    >
+      <div class="flex items-center gap-2">
+        <AlertTriangle class="h-4 w-4 shrink-0" />
+        <span>{{ toastError }}</span>
+      </div>
+      <button
+        type="button"
+        class="text-xs font-medium underline cursor-pointer"
+        @click="toastError = null"
+      >
+        关闭
+      </button>
+    </div>
+
+    <!-- Success Toast Banner -->
+    <div
+      v-if="toastSuccess"
+      class="flex items-center justify-between border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800"
+    >
+      <div class="flex items-center gap-2">
+        <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-600" />
+        <span>{{ toastSuccess }}</span>
+      </div>
+      <button
+        type="button"
+        class="text-xs font-medium underline cursor-pointer"
+        @click="dismissSuccessToast"
+      >
+        关闭
+      </button>
+    </div>
+
+    <!-- Main 3-Pane Workbench Body -->
+    <div class="flex min-h-0 flex-1 overflow-hidden">
+      <ProjectRail
+        :projects="projects"
+        :selected-project-id="selectedProjectId"
+        @select-project="(id) => selectProject(id)"
+        @open-add-project="openAddProject"
+        @toggle-pin="handleTogglePinProject"
+      />
+
+      <EnvironmentRail
+        :project="selectedProject"
+        :environments="currentEnvironments"
+        :selected-environment-id="selectedEnvironmentId"
+        :servers="servers"
+        @select-env="selectEnvironment"
+        @edit-env="openEditEnv"
+        @rescan-project="openRescanProject"
+        @delete-project="handleDeleteProject"
+      />
+
+      <ReleaseStage
+        :project="selectedProject"
+        :environment="selectedEnvironment"
+        :branches="currentBranches"
+        :selected-branch-name="selectedBranchName"
+        :branch="selectedBranch"
+        :branch-online="branchOnline"
+        :branch-fetch-error="branchFetchError"
+        :refreshing-branches="refreshingBranches"
+        :pulling-branch="pullingBranch"
+        :servers="servers"
+        :artifacts="artifacts"
+        :selected-artifact-id="selectedArtifactId"
+        :tasks="tasks"
+        :busy="taskRunning"
+        :active-task-type="activeTaskType"
+        :inspecting-remote="inspectingRemote"
+        :logs="logs"
+        :active-task-label="activeTaskLabel"
+        :last-task-status="lastTaskStatus"
+        :last-task-exit-code="lastTaskExitCode"
+        @select-branch="(name) => (selectedBranchName = name)"
+        @refresh-branches="handleRefreshBranches"
+        @pull-branch="handleSyncBranchRequest"
+        @start-build="handleStartBuild"
+        @select-artifact="(id) => (selectedArtifactId = id)"
+        @inspect-remote="handleInspectRemote"
+        @request-deploy="requestDeploy"
+        @request-rollback="requestRollback"
+        @edit-env="openEditEnv"
+        @view-task-log="handleViewTaskLog"
+        @clear-logs="logs = []"
+      />
+    </div>
+
+    <!-- Dialogs -->
+    <AddProjectDialog
+      v-model:open="addProjectOpen"
+      :existing-project="rescanTargetProject"
+      :existing-environments="rescanTargetProject ? currentEnvironments : []"
+      :existing-repo-paths="projects.map((p) => p.repo_path)"
+      @saved="handleProjectSaved"
+    />
+
+    <EditEnvironmentDialog
+      v-model:open="editEnvOpen"
+      :environment="editingEnv"
+      :servers="servers"
+      :branches="currentBranches"
+      :project-default-branch="selectedProject?.default_branch ?? 'master'"
+      @saved="
+        async (updated) => {
+          await refreshCurrentEnvData()
+          if (updated.id === selectedEnvironmentId) {
+            syncBranchForEnvironment(selectedProject, updated)
+          }
+        }
+      "
+      @open-servers="serverManagerOpen = true"
+      @servers-changed="loadAllData"
+    />
+
+    <ServerManagerDialog
+      v-model:open="serverManagerOpen"
+      :servers="servers"
+      @changed="loadAllData"
+    />
+
+    <ConfigImportExportDialog
+      v-model:open="importExportOpen"
+      @imported="loadAllData"
+    />
+
+    <NotificationSettingsDialog
+      v-model:open="notificationSettingsOpen"
+      :settings="appSettings"
+      @saved="
+        (s) => {
+          appSettings = s
+          showSuccessToast('通知配置已保存', 3000)
+        }
+      "
+    />
+
+    <UpdateDialog
+      v-model:open="updateDialogOpen"
+      :version-info="versionInfo"
+      :settings="appSettings"
+      :initial-result="updateCheckResult"
+      @checked="(res) => (updateCheckResult = res)"
+      @settings-saved="
+        (s) => {
+          appSettings = s
+          if (versionInfo) {
+            versionInfo = {
+              ...versionInfo,
+              github_repo: s.github_repo,
+              github_proxy_url: s.github_proxy_url,
+              auto_check_updates: s.auto_check_updates,
+            }
+          }
+          showSuccessToast('更新源配置已保存', 2500)
+        }
+      "
+    />
+
+    <DeployConfirmDialog
+      v-model:open="deployConfirmOpen"
+      :mode="deployConfirmMode"
+      :project="selectedProject"
+      :environment="selectedEnvironment"
+      :server="boundServer"
+      :artifact="pendingDeployArtifact"
+      @confirm="executeConfirmedAction"
+    />
+
+    <QuickSearchDialog
+      v-model:open="quickSearchOpen"
+      :projects="projects"
+      :environments-by-project="environmentsMap"
+      @jump="({ projectId, environmentId }) => selectProject(projectId, environmentId)"
+    />
+
+    <!-- Sync (Pull + Push) Confirmation Dialog when local commits will be pushed -->
+    <Dialog
+      v-model:open="syncConfirmOpen"
+      title="确认拉取并推送到远端"
+      description="检测到本地有未推送提交，同步过程将检查工作区干净并先合并远端提交，无冲突后再推送到远端仓库"
+      max-width-class="max-w-md"
+    >
+      <div v-if="selectedProject && selectedBranch" class="space-y-2 text-xs">
+        <div class="rounded border border-border bg-muted/40 p-3 space-y-1">
+          <div>项目：<strong>{{ selectedProject.name }}</strong></div>
+          <div>
+            目标分支：<code class="font-mono">{{ selectedProject.remote_name }}/{{ selectedBranch.name }}</code>
+          </div>
+          <div>
+            变更摘要：
+            <span v-if="selectedBranch.behind_count > 0" class="text-amber-700 font-medium">
+              拉取合并 {{ selectedBranch.behind_count }} 个远端提交；
+            </span>
+            <span class="text-primary font-medium">
+              {{
+                selectedBranch.has_remote
+                  ? `推送 ${selectedBranch.ahead_count} 个本地提交`
+                  : '首次推送当前本地分支到远端'
+              }}
+            </span>
+          </div>
+        </div>
+        <p class="text-[11px] text-muted-foreground">
+          若合并期间发生冲突，将自动中止并还原工作区，不会推送任何内容。
+        </p>
+      </div>
+      <template #footer>
+        <Button variant="outline" @click="syncConfirmOpen = false">取消</Button>
+        <Button variant="default" @click="executeSyncBranch">确认拉取并推送</Button>
+      </template>
+    </Dialog>
+
+    <!-- First-time SSH Fingerprint Trust Dialog -->
+    <Dialog
+      v-model:open="trustPromptOpen"
+      title="首次连接：确认 SSH 服务器主机指纹"
+      description="为防止中间人攻击，请核对目标服务器的 Host Key 指纹并确认信任"
+      max-width-class="max-w-md"
+    >
+      <div v-if="trustPromptInfo" class="space-y-2.5 text-xs">
+        <div class="rounded border border-border bg-muted/40 p-3 space-y-1">
+          <div>服务器：<strong>{{ trustPromptInfo.serverName }}</strong></div>
+          <div>密钥类型：<code class="font-mono">{{ trustPromptInfo.keyType }}</code></div>
+          <div class="break-all">
+            指纹：<code class="font-mono text-primary">{{ trustPromptInfo.fingerprint }}</code>
+          </div>
+        </div>
+        <p class="text-[11px] text-muted-foreground">
+          信任后该指纹将保存在本地 SQLite 中，后续若服务器指纹发生变化将立即拦截并告警。
+        </p>
+      </div>
+      <template #footer>
+        <Button variant="outline" @click="trustPromptOpen = false">取消</Button>
+        <Button variant="default" @click="confirmTrustAndRetry">
+          <ShieldCheck class="h-3.5 w-3.5" />
+          <span>信任指纹并继续</span>
+        </Button>
+      </template>
+    </Dialog>
+  </div>
+</template>

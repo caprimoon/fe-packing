@@ -1,0 +1,178 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import type {
+  AppPathsInfo,
+  AppSettings,
+  AppVersionInfo,
+  ArtifactManifest,
+  ArtifactRecord,
+  BranchInfo,
+  BranchPullResult,
+  BranchRefreshResult,
+  ConnectionTestResult,
+  EnvironmentRecord,
+  ImportSummary,
+  NginxRootCandidate,
+  ProjectRecord,
+  ProjectScanResult,
+  RemoteInspectResult,
+  SaveAppSettingsInput,
+  SaveProjectWithEnvsInput,
+  SaveServerInput,
+  ServerProfile,
+  TaskLogEvent,
+  TaskRecord,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+  WecomCaptureResult,
+  WecomNotifyResult,
+  WecomTestResult,
+} from '@/types/ipc'
+
+export const api = {
+  getAppPaths: () => invoke<AppPathsInfo>('get_app_paths'),
+  scanProjectDirectory: (dirPath: string) =>
+    invoke<ProjectScanResult>('scan_project_directory', { dirPath }),
+  scanProjectsBatch: (paths: string[]) =>
+    invoke<ProjectScanResult[]>('scan_projects_batch_command', { paths }),
+  listProjects: () => invoke<ProjectRecord[]>('list_projects'),
+  saveProjectWithEnvs: (input: SaveProjectWithEnvsInput) =>
+    invoke<ProjectRecord>('save_project_with_envs', { input }),
+  updateProjectSettings: (params: {
+    projectId: string
+    name: string
+    remoteName: string
+    packageManager: string
+    defaultBranch: string
+  }) => invoke<ProjectRecord>('update_project_settings', params),
+  deleteProject: (projectId: string) => invoke<void>('delete_project', { projectId }),
+  setProjectPinned: (projectId: string, pinned: boolean) =>
+    invoke<ProjectRecord>('set_project_pinned', { projectId, pinned }),
+  refreshProjectBranches: (projectId: string) =>
+    invoke<BranchRefreshResult>('refresh_project_branches', { projectId }),
+  readProjectBranches: (projectId: string) =>
+    invoke<BranchInfo[]>('read_project_branches', { projectId }),
+  pullProjectBranch: (projectId: string, branchName: string) =>
+    invoke<BranchPullResult>('pull_project_branch', { projectId, branchName }),
+  syncProjectBranch: (projectId: string, branchName: string) =>
+    invoke<BranchPullResult>('sync_project_branch', { projectId, branchName }),
+
+  listEnvironments: (projectId: string) =>
+    invoke<EnvironmentRecord[]>('list_environments', { projectId }),
+  saveEnvironmentConfig: (params: {
+    environmentId: string
+    displayName: string
+    isProd: boolean
+    outDir: string
+    defaultBranch: string | null
+    serverId: string | null
+    remoteDir: string | null
+    healthCheckUrl: string | null
+  }) => invoke<EnvironmentRecord>('save_environment_config', params),
+
+  listServers: () => invoke<ServerProfile[]>('list_servers'),
+  saveServer: (input: SaveServerInput) => invoke<ServerProfile>('save_server', { input }),
+  deleteServer: (serverId: string) => invoke<void>('delete_server', { serverId }),
+  trustServerFingerprint: (serverId: string, fingerprint: string) =>
+    invoke<void>('trust_server_fingerprint', { serverId, fingerprint }),
+  testServerConnection: (serverId: string) =>
+    invoke<ConnectionTestResult>('test_server_connection', { serverId }),
+  scanServerNginxDirectories: (serverId: string) =>
+    invoke<NginxRootCandidate[]>('scan_server_nginx_directories', { serverId }),
+
+  exportConfigJson: (mode: 'masked' | 'encrypted' | 'plaintext', passphrase: string | null) =>
+    invoke<string>('export_config_json', { mode, passphrase }),
+  importConfigJson: (
+    jsonContent: string,
+    passphrase: string | null,
+    mergeStrategy: 'upsert' | 'skip_existing',
+  ) => invoke<ImportSummary>('import_config_json', { jsonContent, passphrase, mergeStrategy }),
+  saveExportJsonFile: (filePath: string, content: string) =>
+    invoke<void>('save_export_json_file', { filePath, content }),
+
+  getAppSettings: () => invoke<AppSettings>('get_app_settings'),
+  saveAppSettings: (input: SaveAppSettingsInput) =>
+    invoke<AppSettings>('save_app_settings', { input }),
+  sendSystemNotification: (title: string, body: string) =>
+    invoke<void>('send_system_notification', { title, body }),
+  testWecomNotification: (input: SaveAppSettingsInput) =>
+    invoke<WecomTestResult>('test_wecom_notification', { input }),
+  captureWecomChatId: (input: SaveAppSettingsInput) =>
+    invoke<WecomCaptureResult>('capture_wecom_chat_id', { input }),
+  cancelWecomChatCapture: () => invoke<void>('cancel_wecom_chat_capture'),
+  notifyWecomTaskResult: (params: {
+    taskType: 'deploy' | 'rollback'
+    projectId: string
+    environmentId: string
+    artifactId?: string | null
+    durationMs?: number | null
+  }) =>
+    invoke<WecomNotifyResult>('notify_wecom_task_result', {
+      taskType: params.taskType,
+      projectId: params.projectId,
+      environmentId: params.environmentId,
+      artifactId: params.artifactId ?? null,
+      durationMs: params.durationMs ?? null,
+    }),
+
+  startBuild: (
+    projectId: string,
+    environmentId: string,
+    branchName: string,
+    commitSha: string,
+  ) =>
+    invoke<[TaskRecord, ArtifactRecord]>('start_build', {
+      projectId,
+      environmentId,
+      branchName,
+      commitSha,
+    }),
+  listArtifacts: (projectId: string, environmentId?: string | null) =>
+    invoke<ArtifactRecord[]>('list_artifacts', {
+      projectId,
+      environmentId: environmentId ?? null,
+    }),
+  readArtifactManifest: (artifactId: string) =>
+    invoke<ArtifactManifest>('read_artifact_manifest', { artifactId }),
+
+  inspectRemoteState: (environmentId: string) =>
+    invoke<RemoteInspectResult>('inspect_remote_state', { environmentId }),
+  startDeploy: (environmentId: string, artifactId: string) =>
+    invoke<TaskRecord>('start_deploy', { environmentId, artifactId }),
+  startRollback: (environmentId: string) =>
+    invoke<TaskRecord>('start_rollback', { environmentId }),
+
+  listTasks: (projectId?: string | null, environmentId?: string | null) =>
+    invoke<TaskRecord[]>('list_tasks', {
+      projectId: projectId ?? null,
+      environmentId: environmentId ?? null,
+    }),
+  readTaskLog: (taskId: string) => invoke<string>('read_task_log', { taskId }),
+
+  onTaskLog: (cb: (event: TaskLogEvent) => void): Promise<UnlistenFn> =>
+    listen<TaskLogEvent>('task-log', (e) => cb(e.payload)),
+
+  getAppVersionInfo: () => invoke<AppVersionInfo>('get_app_version_info'),
+  saveUpdateSettings: (params: {
+    githubRepo: string
+    githubProxyUrl: string
+    autoCheckUpdates: boolean
+  }) => invoke<AppSettings>('save_update_settings', params),
+  checkForUpdates: (githubRepo?: string | null) =>
+    invoke<UpdateCheckResult>('check_for_updates', { githubRepo: githubRepo ?? null }),
+  downloadAndInstallUpdate: (params: {
+    assetName: string
+    downloadUrl: string
+    checksumUrl?: string | null
+    githubProxyUrl?: string | null
+  }) =>
+    invoke<string>('download_and_install_update', {
+      assetName: params.assetName,
+      downloadUrl: params.downloadUrl,
+      checksumUrl: params.checksumUrl ?? null,
+      githubProxyUrl: params.githubProxyUrl ?? null,
+    }),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  onUpdateProgress: (cb: (event: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressEvent>('update-progress', (e) => cb(e.payload)),
+}

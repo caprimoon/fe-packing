@@ -1,0 +1,78 @@
+name: Release Windows Desktop App
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust unit tests & frontend typecheck
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          pnpm typecheck
+
+      - name: Build Tauri Release & NSIS installer
+        run: pnpm tauri build --bundles nsis
+
+      - name: Collect release assets & SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+
+          $portable = "release-assets/FE-Packing-$tag-x64-portable.exe"
+          Copy-Item "src-tauri/target/release/fe-packing.exe" $portable -Force
+
+          $nsisSrc = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsisSrc) {
+            throw "NSIS installer was not generated"
+          }
+          $setup = "release-assets/FE-Packing-$tag-x64-setup.exe"
+          Copy-Item $nsisSrc.FullName $setup -Force
+
+          $lines = foreach ($file in @($portable, $setup)) {
+            $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path $file -Leaf
+            "$hash  $name"
+          }
+          $lines | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          overwrite_files: true
+          files: |
+            release-assets/*.exe
+            release-assets/SHA256SUMS.txt

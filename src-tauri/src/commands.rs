@@ -1,0 +1,851 @@
+use crate::builder::{run_build_task, BuildPaths, FileAndCallbackLogSink, LogSink};
+use crate::db::Database;
+use crate::deployer::{
+    inspect_remote_environment, run_deploy_task, run_rollback_task, scan_server_nginx_roots,
+    test_ssh_connection,
+};
+use crate::error::{AppError, AppResult};
+use crate::git_ops::{list_branches, pull_branch, refresh_branches, sync_branch};
+use crate::locks::TaskLocks;
+use crate::models::{
+    AppPathsInfo, AppSettings, AppVersionInfo, ArtifactManifest, ArtifactRecord, BranchInfo,
+    BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord, ImportSummary,
+    NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteInspectResult,
+    SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput, ServerProfile, TaskLogEvent,
+    TaskRecord, UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
+    WecomNotifyResult, WecomTestResult,
+};
+use crate::notify::{
+    capture_wecom_aibot_chat_id, format_deploy_markdown, format_rollback_markdown,
+    send_wecom_markdown, send_windows_toast, DEFAULT_WECOM_WS_URL,
+};
+use crate::scanner::{scan_project_dir, scan_projects_batch};
+use crate::updater::{
+    current_exe_path_string, current_version, detect_install_mode, download_and_apply_update,
+    fetch_github_releases, open_url_in_browser,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::oneshot;
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub locks: TaskLocks,
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub artifacts_dir: PathBuf,
+    pub worktrees_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub operator: String,
+    pub wecom_capture_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+#[tauri::command]
+pub fn get_app_paths(state: State<'_, AppState>) -> AppPathsInfo {
+    AppPathsInfo {
+        data_dir: state.data_dir.to_string_lossy().to_string(),
+        db_path: state.db_path.to_string_lossy().to_string(),
+        artifacts_dir: state.artifacts_dir.to_string_lossy().to_string(),
+        worktrees_dir: state.worktrees_dir.to_string_lossy().to_string(),
+        logs_dir: state.logs_dir.to_string_lossy().to_string(),
+        current_user: state.operator.clone(),
+    }
+}
+
+#[tauri::command]
+pub fn scan_project_directory(dir_path: String) -> AppResult<ProjectScanResult> {
+    scan_project_dir(&PathBuf::from(dir_path))
+}
+
+#[tauri::command]
+pub async fn scan_projects_batch_command(paths: Vec<String>) -> AppResult<Vec<ProjectScanResult>> {
+    tokio::task::spawn_blocking(move || {
+        let pbufs: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        scan_projects_batch(&pbufs)
+    })
+    .await
+    .map_err(|e| AppError::Validation(format!("批量扫描目录异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn list_projects(state: State<'_, AppState>) -> AppResult<Vec<ProjectRecord>> {
+    state.db.list_projects()
+}
+
+#[tauri::command]
+pub fn save_project_with_envs(
+    state: State<'_, AppState>,
+    input: SaveProjectWithEnvsInput,
+) -> AppResult<ProjectRecord> {
+    state.db.save_project_with_envs(input)
+}
+
+#[tauri::command]
+pub fn update_project_settings(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+    remote_name: String,
+    package_manager: String,
+    default_branch: String,
+) -> AppResult<ProjectRecord> {
+    state.db.update_project_settings(
+        &project_id,
+        &name,
+        &remote_name,
+        &package_manager,
+        &default_branch,
+    )
+}
+
+#[tauri::command]
+pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    state.db.delete_project(&project_id)
+}
+
+#[tauri::command]
+pub fn set_project_pinned(
+    state: State<'_, AppState>,
+    project_id: String,
+    pinned: bool,
+) -> AppResult<ProjectRecord> {
+    state.db.set_project_pinned(&project_id, pinned)
+}
+
+#[tauri::command]
+pub async fn refresh_project_branches(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<BranchRefreshResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let project = db.get_project(&project_id)?;
+        let res = refresh_branches(
+            &project.id,
+            &PathBuf::from(&project.repo_path),
+            &project.remote_name,
+        )?;
+        let fetched_at = if res.online {
+            Some(res.fetched_at.as_str())
+        } else {
+            None
+        };
+        db.update_project_branches(&project.id, &res.branches, fetched_at)?;
+        Ok(res)
+    })
+    .await
+    .map_err(|e| AppError::Git(format!("刷新分支任务异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn read_project_branches(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<Vec<BranchInfo>> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let project = db.get_project(&project_id)?;
+        let branches = list_branches(&PathBuf::from(&project.repo_path), &project.remote_name);
+        db.update_project_branches(&project.id, &branches, None)?;
+        Ok(branches)
+    })
+    .await
+    .map_err(|e| AppError::Git(format!("读取本地分支状态异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn pull_project_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    branch_name: String,
+) -> AppResult<BranchPullResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let project = db.get_project(&project_id)?;
+        let res = pull_branch(
+            &project.id,
+            &PathBuf::from(&project.repo_path),
+            &project.remote_name,
+            &branch_name,
+        )?;
+        db.update_project_branches(&project.id, &res.branches, Some(&res.fetched_at))?;
+        Ok(res)
+    })
+    .await
+    .map_err(|e| AppError::Git(format!("拉取合并任务异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn sync_project_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    branch_name: String,
+) -> AppResult<BranchPullResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let project = db.get_project(&project_id)?;
+        let res = sync_branch(
+            &project.id,
+            &PathBuf::from(&project.repo_path),
+            &project.remote_name,
+            &branch_name,
+        )?;
+        db.update_project_branches(&project.id, &res.branches, Some(&res.fetched_at))?;
+        Ok(res)
+    })
+    .await
+    .map_err(|e| AppError::Git(format!("拉取/推送同步任务异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn list_environments(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<Vec<EnvironmentRecord>> {
+    state.db.list_environments(&project_id)
+}
+
+#[tauri::command]
+pub fn save_environment_config(
+    state: State<'_, AppState>,
+    environment_id: String,
+    display_name: String,
+    is_prod: bool,
+    out_dir: String,
+    default_branch: Option<String>,
+    server_id: Option<String>,
+    remote_dir: Option<String>,
+    health_check_url: Option<String>,
+) -> AppResult<EnvironmentRecord> {
+    state.db.update_environment_config(
+        &environment_id,
+        &display_name,
+        is_prod,
+        &out_dir,
+        default_branch,
+        server_id,
+        remote_dir,
+        health_check_url,
+    )
+}
+
+#[tauri::command]
+pub fn list_servers(state: State<'_, AppState>) -> AppResult<Vec<ServerProfile>> {
+    state.db.list_servers()
+}
+
+#[tauri::command]
+pub fn save_server(
+    state: State<'_, AppState>,
+    input: SaveServerInput,
+) -> AppResult<ServerProfile> {
+    state.db.save_server(input)
+}
+
+#[tauri::command]
+pub fn delete_server(state: State<'_, AppState>, server_id: String) -> AppResult<()> {
+    state.db.delete_server(&server_id)
+}
+
+#[tauri::command]
+pub fn trust_server_fingerprint(
+    state: State<'_, AppState>,
+    server_id: String,
+    fingerprint: String,
+) -> AppResult<()> {
+    state.db.set_server_fingerprint(&server_id, &fingerprint)
+}
+
+#[tauri::command]
+pub async fn test_server_connection(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> AppResult<ConnectionTestResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let srv = db.get_server_with_secret(&server_id)?;
+        Ok(test_ssh_connection(&srv))
+    })
+    .await
+    .map_err(|e| AppError::Deploy(format!("测试连接异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn scan_server_nginx_directories(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> AppResult<Vec<NginxRootCandidate>> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || scan_server_nginx_roots(&db, &server_id))
+        .await
+        .map_err(|e| AppError::Deploy(format!("扫描 Nginx 目录线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn export_config_json(
+    state: State<'_, AppState>,
+    mode: String,
+    passphrase: Option<String>,
+) -> AppResult<String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || db.export_config(&mode, passphrase.as_deref()))
+        .await
+        .map_err(|e| AppError::Crypto(format!("导出配置线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn import_config_json(
+    state: State<'_, AppState>,
+    json_content: String,
+    passphrase: Option<String>,
+    merge_strategy: String,
+) -> AppResult<ImportSummary> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        db.import_config(&json_content, passphrase.as_deref(), &merge_strategy)
+    })
+    .await
+    .map_err(|e| AppError::Crypto(format!("导入配置线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn save_export_json_file(file_path: String, content: String) -> AppResult<()> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() || !trimmed.to_lowercase().ends_with(".json") {
+        return Err(AppError::Validation("保存路径必须为 .json 文件".into()));
+    }
+    let path = PathBuf::from(trimmed);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, content.as_bytes())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_app_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    state.db.get_app_settings()
+}
+
+#[tauri::command]
+pub fn save_app_settings(
+    state: State<'_, AppState>,
+    input: SaveAppSettingsInput,
+) -> AppResult<AppSettings> {
+    state.db.save_app_settings(&input)
+}
+
+fn resolve_wecom_config_from_input(
+    db: &Database,
+    input: &SaveAppSettingsInput,
+) -> AppResult<WecomConfigSecret> {
+    let existing = db.get_wecom_config_secret()?;
+    let mode = match input.wecom_mode.trim() {
+        "webhook" => "webhook".to_string(),
+        _ => "aibot_ws".to_string(),
+    };
+    let ws_url = {
+        let trimmed = input.wecom_ws_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_WECOM_WS_URL.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let secret = match input.wecom_secret.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ if input.keep_existing_wecom_secret.unwrap_or(true) => existing.secret,
+        _ => None,
+    };
+    let webhook_url = match input.wecom_webhook_url.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ if input.keep_existing_wecom_webhook.unwrap_or(true) => existing.webhook_url,
+        _ => None,
+    };
+    let chat_type = if input.wecom_chat_type == 2 { 2 } else { 1 };
+    Ok(WecomConfigSecret {
+        enabled: input.wecom_enabled,
+        mode,
+        ws_url,
+        bot_id: input.wecom_bot_id.trim().to_string(),
+        secret,
+        chat_type,
+        chat_id: input.wecom_chat_id.trim().to_string(),
+        webhook_url,
+        notify_on_deploy: input.wecom_notify_on_deploy,
+        notify_on_rollback: input.wecom_notify_on_rollback,
+    })
+}
+
+#[tauri::command]
+pub async fn test_wecom_notification(
+    state: State<'_, AppState>,
+    input: SaveAppSettingsInput,
+) -> AppResult<WecomTestResult> {
+    let cfg = match resolve_wecom_config_from_input(&state.db, &input) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(WecomTestResult {
+                ok: false,
+                message: e.to_string(),
+            })
+        }
+    };
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mode_label = if cfg.mode == "webhook" {
+        "群机器人 Webhook"
+    } else {
+        "智能机器人（长连接 API）"
+    };
+    let md = format!(
+        "### ✅ FE Packing 企微通知测试\n\
+         - **通知方式**：{mode_label}\n\
+         - **操作人**：{}\n\
+         - **发送时间**：{now}\n\
+         - **说明**：当前测试配置工作正常，后续前端部署完成后将自动向此会话推送上线详情。",
+        state.operator
+    );
+    match send_wecom_markdown(&cfg, &md).await {
+        Ok(message) => Ok(WecomTestResult { ok: true, message }),
+        Err(e) => Ok(WecomTestResult {
+            ok: false,
+            message: e.to_string(),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn capture_wecom_chat_id(
+    state: State<'_, AppState>,
+    input: SaveAppSettingsInput,
+) -> AppResult<WecomCaptureResult> {
+    let cfg = resolve_wecom_config_from_input(&state.db, &input)?;
+    let secret = cfg
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Validation("请先填写企微智能机器人 Secret（或使用已保存密钥）".into()))?
+        .to_string();
+
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut slot = state.wecom_capture_cancel.lock().unwrap();
+        if let Some(prev) = slot.take() {
+            let _ = prev.send(());
+        }
+        *slot = Some(tx);
+    }
+
+    let res = capture_wecom_aibot_chat_id(&cfg.ws_url, &cfg.bot_id, &secret, rx).await;
+    {
+        let mut slot = state.wecom_capture_cancel.lock().unwrap();
+        *slot = None;
+    }
+    res
+}
+
+#[tauri::command]
+pub fn cancel_wecom_chat_capture(state: State<'_, AppState>) -> AppResult<()> {
+    let mut slot = state.wecom_capture_cancel.lock().unwrap();
+    if let Some(tx) = slot.take() {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn notify_wecom_task_result(
+    state: State<'_, AppState>,
+    task_type: String,
+    project_id: String,
+    environment_id: String,
+    artifact_id: Option<String>,
+    duration_ms: Option<i64>,
+) -> AppResult<WecomNotifyResult> {
+    let cfg = state.db.get_wecom_config_secret()?;
+    let has_creds = if cfg.mode == "webhook" {
+        cfg.webhook_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    } else {
+        !cfg.bot_id.trim().is_empty()
+            && cfg.secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && !cfg.chat_id.trim().is_empty()
+    };
+    let should_send = cfg.enabled
+        && match task_type.as_str() {
+            "deploy" => cfg.notify_on_deploy,
+            "rollback" => cfg.notify_on_rollback,
+            _ => false,
+        };
+    if !should_send {
+        let skip_msg = if !cfg.enabled && has_creds {
+            "已跳过：检测到已配置企微机器人，但未开启「启用企微通知」开关".to_string()
+        } else if cfg.enabled {
+            match task_type.as_str() {
+                "deploy" => "已跳过：未勾选「部署成功后通知」".to_string(),
+                "rollback" => "已跳过：未勾选「回滚成功后通知」".to_string(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        return Ok(WecomNotifyResult {
+            sent: false,
+            skipped: true,
+            message: skip_msg,
+        });
+    }
+
+    let project = state.db.get_project(&project_id)?;
+    let env = state.db.get_environment(&environment_id)?;
+    let server_label = match env.server_id.as_deref() {
+        Some(sid) if !sid.trim().is_empty() => match state.db.get_server_with_secret(sid) {
+            Ok(s) => format!("{} ({})", s.profile.name, s.profile.host),
+            Err(_) => sid.to_string(),
+        },
+        _ => "未绑定服务器".to_string(),
+    };
+    let remote_dir = env.remote_dir.as_deref().unwrap_or("-").to_string();
+
+    let markdown = if task_type == "rollback" {
+        format_rollback_markdown(
+            &project.name,
+            &env.display_name,
+            &env.script_name,
+            env.is_prod,
+            &server_label,
+            &remote_dir,
+            &state.operator,
+            duration_ms,
+        )
+    } else {
+        let art = match artifact_id.as_deref() {
+            Some(aid) if !aid.trim().is_empty() => state.db.get_artifact(aid).ok(),
+            _ => None,
+        };
+        let (branch, short_sha, commit_msg, commit_author) = match art {
+            Some(a) => (
+                a.branch,
+                a.commit_short_sha,
+                a.commit_message,
+                a.commit_author,
+            ),
+            None => (
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ),
+        };
+        format_deploy_markdown(
+            &project.name,
+            &env.display_name,
+            &env.script_name,
+            env.is_prod,
+            &branch,
+            &short_sha,
+            &commit_msg,
+            &commit_author,
+            &server_label,
+            &remote_dir,
+            env.health_check_url.as_deref(),
+            &state.operator,
+            duration_ms,
+        )
+    };
+
+    let msg = send_wecom_markdown(&cfg, &markdown).await?;
+    Ok(WecomNotifyResult {
+        sent: true,
+        skipped: false,
+        message: msg,
+    })
+}
+
+#[tauri::command]
+pub fn send_system_notification(
+    state: State<'_, AppState>,
+    title: String,
+    body: String,
+) -> AppResult<()> {
+    let settings = state.db.get_app_settings()?;
+    if settings.system_notifications_enabled {
+        send_windows_toast(&title, &body);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_build(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    environment_id: String,
+    branch_name: String,
+    commit_sha: String,
+) -> AppResult<(TaskRecord, ArtifactRecord)> {
+    let db = Arc::clone(&state.db);
+    let locks = state.locks.clone();
+    let paths = BuildPaths {
+        worktrees_dir: state.worktrees_dir.clone(),
+        artifacts_dir: state.artifacts_dir.clone(),
+        logs_dir: state.logs_dir.clone(),
+    };
+    let operator = state.operator.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let env_id_for_sink = environment_id.clone();
+        run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &project_id,
+            &environment_id,
+            &branch_name,
+            &commit_sha,
+            &operator,
+            move |task_id, log_path| {
+                let app_handle = app.clone();
+                let sink = FileAndCallbackLogSink::new(
+                    task_id.to_string(),
+                    env_id_for_sink,
+                    log_path,
+                    move |evt: TaskLogEvent| {
+                        let _ = app_handle.emit("task-log", evt);
+                    },
+                )?;
+                Ok(Arc::new(sink))
+            },
+        )
+    })
+    .await
+    .map_err(|e| AppError::Build(format!("构建任务线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn list_artifacts(
+    state: State<'_, AppState>,
+    project_id: String,
+    environment_id: Option<String>,
+) -> AppResult<Vec<ArtifactRecord>> {
+    state
+        .db
+        .list_artifacts(&project_id, environment_id.as_deref())
+}
+
+#[tauri::command]
+pub fn read_artifact_manifest(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> AppResult<ArtifactManifest> {
+    let art = state.db.get_artifact(&artifact_id)?;
+    let raw = std::fs::read_to_string(&art.manifest_path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+#[tauri::command]
+pub async fn inspect_remote_state(
+    state: State<'_, AppState>,
+    environment_id: String,
+) -> AppResult<RemoteInspectResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || inspect_remote_environment(&db, &environment_id))
+        .await
+        .map_err(|e| AppError::Deploy(format!("远端检查线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn start_deploy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    environment_id: String,
+    artifact_id: String,
+) -> AppResult<TaskRecord> {
+    let db = Arc::clone(&state.db);
+    let locks = state.locks.clone();
+    let logs_dir = state.logs_dir.clone();
+    let operator = state.operator.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let env_id_for_sink = environment_id.clone();
+        run_deploy_task(
+            &db,
+            &locks,
+            &logs_dir,
+            &environment_id,
+            &artifact_id,
+            &operator,
+            move |task_id, log_path| {
+                let app_handle = app.clone();
+                let sink = FileAndCallbackLogSink::new(
+                    task_id.to_string(),
+                    env_id_for_sink,
+                    log_path,
+                    move |evt: TaskLogEvent| {
+                        let _ = app_handle.emit("task-log", evt);
+                    },
+                )?;
+                let dyn_sink: Arc<dyn LogSink> = Arc::new(sink);
+                Ok(dyn_sink)
+            },
+        )
+    })
+    .await
+    .map_err(|e| AppError::Deploy(format!("部署任务线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn start_rollback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    environment_id: String,
+) -> AppResult<TaskRecord> {
+    let db = Arc::clone(&state.db);
+    let locks = state.locks.clone();
+    let logs_dir = state.logs_dir.clone();
+    let operator = state.operator.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let env_id_for_sink = environment_id.clone();
+        run_rollback_task(
+            &db,
+            &locks,
+            &logs_dir,
+            &environment_id,
+            &operator,
+            move |task_id, log_path| {
+                let app_handle = app.clone();
+                let sink = FileAndCallbackLogSink::new(
+                    task_id.to_string(),
+                    env_id_for_sink,
+                    log_path,
+                    move |evt: TaskLogEvent| {
+                        let _ = app_handle.emit("task-log", evt);
+                    },
+                )?;
+                let dyn_sink: Arc<dyn LogSink> = Arc::new(sink);
+                Ok(dyn_sink)
+            },
+        )
+    })
+    .await
+    .map_err(|e| AppError::Deploy(format!("回滚任务线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn list_tasks(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    environment_id: Option<String>,
+) -> AppResult<Vec<TaskRecord>> {
+    state
+        .db
+        .list_tasks(project_id.as_deref(), environment_id.as_deref())
+}
+
+#[tauri::command]
+pub fn read_task_log(state: State<'_, AppState>, task_id: String) -> AppResult<String> {
+    let tasks = state.db.list_tasks(None, None)?;
+    let task = tasks
+        .into_iter()
+        .find(|t| t.id == task_id)
+        .ok_or_else(|| AppError::NotFound(format!("未找到任务 `{task_id}`")))?;
+    if !PathBuf::from(&task.log_path).exists() {
+        return Ok(String::new());
+    }
+    Ok(std::fs::read_to_string(&task.log_path)?)
+}
+
+#[tauri::command]
+pub fn get_app_version_info(state: State<'_, AppState>) -> AppResult<AppVersionInfo> {
+    let settings = state.db.get_app_settings()?;
+    Ok(AppVersionInfo {
+        version: current_version().to_string(),
+        install_mode: detect_install_mode(),
+        exe_path: current_exe_path_string(),
+        github_repo: settings.github_repo,
+        github_proxy_url: settings.github_proxy_url,
+        auto_check_updates: settings.auto_check_updates,
+    })
+}
+
+#[tauri::command]
+pub fn save_update_settings(
+    state: State<'_, AppState>,
+    github_repo: String,
+    github_proxy_url: String,
+    auto_check_updates: bool,
+) -> AppResult<AppSettings> {
+    state
+        .db
+        .save_update_settings(&github_repo, &github_proxy_url, auto_check_updates)
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    state: State<'_, AppState>,
+    github_repo: Option<String>,
+) -> AppResult<UpdateCheckResult> {
+    let settings = state.db.get_app_settings()?;
+    let target_repo = match github_repo.as_deref().map(str::trim) {
+        Some(r) if !r.is_empty() => {
+            Database::validate_update_settings(r, &settings.github_proxy_url)?.0
+        }
+        _ => settings.github_repo,
+    };
+    fetch_github_releases(&target_repo, current_version(), &detect_install_mode()).await
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_name: String,
+    download_url: String,
+    checksum_url: Option<String>,
+    github_proxy_url: Option<String>,
+) -> AppResult<String> {
+    let settings = state.db.get_app_settings()?;
+    let proxy = github_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(settings.github_proxy_url);
+    let data_dir = state.data_dir.clone();
+    let install_mode = detect_install_mode();
+
+    let installed_name = download_and_apply_update(
+        &data_dir,
+        &asset_name,
+        &download_url,
+        checksum_url.as_deref(),
+        &proxy,
+        &install_mode,
+        move |evt: UpdateProgressEvent| {
+            let _ = app.emit("update-progress", evt);
+        },
+    )
+    .await?;
+
+    let exit_handle = state.db.clone();
+    let _ = exit_handle;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        std::process::exit(0);
+    });
+    Ok(installed_name)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> AppResult<()> {
+    open_url_in_browser(&url)
+}

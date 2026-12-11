@@ -1,0 +1,24 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+dist-ssr/
+release/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+src-tauri/.cargo/config.toml
+*.pdb
+
+# Local Databases & Logs
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.local

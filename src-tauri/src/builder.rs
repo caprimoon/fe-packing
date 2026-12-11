@@ -1,0 +1,764 @@
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::git_ops::{prepare_isolated_worktree, resolve_commit_meta};
+use crate::locks::TaskLocks;
+use crate::models::{
+    ArtifactFileEntry, ArtifactManifest, ArtifactRecord, TaskLogEvent, TaskRecord,
+};
+use crate::validators::{validate_branch_or_sha, validate_out_dir, validate_script_name};
+use chrono::Utc;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub trait LogSink: Send + Sync {
+    fn log(&self, stream: &str, line: &str);
+    fn finish(&self, status: &str, exit_code: Option<i32>);
+}
+
+pub struct FileAndCallbackLogSink<F: Fn(TaskLogEvent) + Send + Sync> {
+    task_id: String,
+    environment_id: String,
+    file: Mutex<File>,
+    callback: F,
+}
+
+impl<F: Fn(TaskLogEvent) + Send + Sync> FileAndCallbackLogSink<F> {
+    pub fn new(
+        task_id: String,
+        environment_id: String,
+        log_path: &Path,
+        callback: F,
+    ) -> AppResult<Self> {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = File::create(log_path)?;
+        Ok(Self {
+            task_id,
+            environment_id,
+            file: Mutex::new(file),
+            callback,
+        })
+    }
+}
+
+impl<F: Fn(TaskLogEvent) + Send + Sync> LogSink for FileAndCallbackLogSink<F> {
+    fn log(&self, stream: &str, line: &str) {
+        let ts = Utc::now().to_rfc3339();
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "[{ts}] [{stream}] {line}");
+        }
+        (self.callback)(TaskLogEvent {
+            task_id: self.task_id.clone(),
+            environment_id: self.environment_id.clone(),
+            stream: stream.to_string(),
+            line: line.to_string(),
+            timestamp: ts,
+            done: false,
+            status: None,
+            exit_code: None,
+        });
+    }
+
+    fn finish(&self, status: &str, exit_code: Option<i32>) {
+        let ts = Utc::now().to_rfc3339();
+        (self.callback)(TaskLogEvent {
+            task_id: self.task_id.clone(),
+            environment_id: self.environment_id.clone(),
+            stream: "system".to_string(),
+            line: format!("任务结束: status={status}, exit_code={exit_code:?}"),
+            timestamp: ts,
+            done: true,
+            status: Some(status.to_string()),
+            exit_code,
+        });
+    }
+}
+
+pub struct BuildPaths {
+    pub worktrees_dir: PathBuf,
+    pub artifacts_dir: PathBuf,
+    pub logs_dir: PathBuf,
+}
+
+pub fn run_build_task<S: LogSink + 'static>(
+    db: &Database,
+    locks: &TaskLocks,
+    paths: &BuildPaths,
+    project_id: &str,
+    environment_id: &str,
+    branch_name: &str,
+    commit_sha: &str,
+    operator: &str,
+    sink_factory: impl FnOnce(&str, &Path) -> AppResult<Arc<S>>,
+) -> AppResult<(TaskRecord, ArtifactRecord)> {
+    let _guard = locks.acquire(project_id, environment_id)?;
+
+    let project = db.get_project(project_id)?;
+    let env = db.get_environment(environment_id)?;
+    if env.project_id != project.id {
+        return Err(AppError::Validation("环境与项目不匹配".into()));
+    }
+
+    let script_name = validate_script_name(&env.script_name)?;
+    let out_dir_rel = validate_out_dir(&env.out_dir)?;
+    let safe_branch = validate_branch_or_sha(branch_name)?;
+    let safe_commit = validate_branch_or_sha(commit_sha)?;
+
+    let repo_path = PathBuf::from(&project.repo_path);
+    if !repo_path.exists() {
+        return Err(AppError::NotFound(format!(
+            "本地仓库路径不存在: {}",
+            repo_path.display()
+        )));
+    }
+
+    let commit_meta = resolve_commit_meta(&repo_path, &safe_commit)?;
+    let task_id = Uuid::new_v4().to_string();
+    let log_path = paths.logs_dir.join(format!("{task_id}.log"));
+    let cmd_summary = format!("{} run {}", project.package_manager, script_name);
+
+    let task = TaskRecord {
+        id: task_id.clone(),
+        project_id: project.id.clone(),
+        environment_id: env.id.clone(),
+        task_type: "build".to_string(),
+        status: "running".to_string(),
+        branch: Some(safe_branch.clone()),
+        commit_sha: Some(commit_meta.commit_sha.clone()),
+        artifact_id: None,
+        operator: operator.to_string(),
+        command_summary: cmd_summary.clone(),
+        exit_code: None,
+        log_path: log_path.to_string_lossy().to_string(),
+        remote_version_before: None,
+        remote_version_after: None,
+        error_message: None,
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: None,
+        duration_ms: None,
+    };
+    db.insert_task(&task)?;
+
+    let sink = sink_factory(&task_id, &log_path)?;
+    let started = Instant::now();
+
+    let result = execute_build_steps(
+        db,
+        paths,
+        &project.id,
+        &project.name,
+        &repo_path,
+        &project.package_manager,
+        &env.id,
+        &env.display_name,
+        &script_name,
+        &out_dir_rel,
+        &safe_branch,
+        &commit_meta,
+        sink.as_ref(),
+    );
+
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    match result {
+        Ok(artifact) => {
+            db.finish_task(
+                &task_id,
+                "success",
+                Some(0),
+                Some(&artifact.id),
+                None,
+                None,
+                None,
+                elapsed_ms,
+            )?;
+            sink.finish("success", Some(0));
+            let updated_task = db
+                .list_tasks(Some(project_id), Some(environment_id))?
+                .into_iter()
+                .find(|t| t.id == task_id)
+                .unwrap_or(task);
+            Ok((updated_task, artifact))
+        }
+        Err((exit_code, err)) => {
+            let msg = err.to_string();
+            sink.log("stderr", &format!("构建中断: {msg}"));
+            db.finish_task(
+                &task_id,
+                "failed",
+                exit_code,
+                None,
+                None,
+                None,
+                Some(&msg),
+                elapsed_ms,
+            )?;
+            sink.finish("failed", exit_code);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_build_steps<S: LogSink>(
+    db: &Database,
+    paths: &BuildPaths,
+    project_id: &str,
+    project_name: &str,
+    repo_path: &Path,
+    package_manager: &str,
+    environment_id: &str,
+    environment_name: &str,
+    script_name: &str,
+    out_dir_rel: &str,
+    branch_name: &str,
+    commit_meta: &crate::models::BranchInfo,
+    sink: &S,
+) -> Result<ArtifactRecord, (Option<i32>, AppError)> {
+    sink.log(
+        "system",
+        &format!(
+            "开始构建项目 `{project_name}` | 环境 `{environment_name}` ({script_name}) | 分支 `{branch_name}` @ {}",
+            commit_meta.short_sha
+        ),
+    );
+    sink.log("system", &format!("Commit 信息: {}", commit_meta.subject));
+
+    sink.log("system", "正在准备隔离构建工作树 (git worktree)...");
+    let wt_dir = prepare_isolated_worktree(
+        repo_path,
+        project_id,
+        &commit_meta.commit_sha,
+        &paths.worktrees_dir,
+    )
+    .map_err(|e| (None, e))?;
+    sink.log(
+        "system",
+        &format!("隔离工作树就绪: {}", wt_dir.display()),
+    );
+
+    // Verify script exists in the checked-out commit's package.json
+    let pkg_json_path = wt_dir.join("package.json");
+    let pkg_raw = std::fs::read_to_string(&pkg_json_path)
+        .map_err(|e| (None, AppError::Build(format!("读取 package.json 失败: {e}"))))?;
+    let pkg: Value = serde_json::from_str(&pkg_raw)
+        .map_err(|e| (None, AppError::Build(format!("解析 package.json 失败: {e}"))))?;
+
+    let script_cmd = pkg
+        .get("scripts")
+        .and_then(|s| s.get(script_name))
+        .and_then(|v| v.as_str());
+    let Some(script_cmd) = script_cmd else {
+        return Err((
+            None,
+            AppError::Build(format!(
+                "所选 commit ({}) 的 package.json 中不存在脚本 `{script_name}`，已中止（不会退回通用 build）",
+                commit_meta.short_sha
+            )),
+        ));
+    };
+    sink.log(
+        "system",
+        &format!("已核验脚本 `{script_name}` => `{script_cmd}`"),
+    );
+
+    // Strict dependency check: install only when node_modules is missing or lockfile hash changed
+    let lockfile_name = if package_manager == "npm" {
+        "package-lock.json"
+    } else {
+        "pnpm-lock.yaml"
+    };
+    let lock_path = wt_dir.join(lockfile_name);
+    let current_lock_hash = if lock_path.exists() {
+        sha256_file(&lock_path).map_err(|e| (None, e))?
+    } else {
+        "no-lockfile".to_string()
+    };
+
+    let marker_path = wt_dir.join(".fe-packing-lockhash");
+    let prev_marker = std::fs::read_to_string(&marker_path).ok();
+    let node_modules_exists = wt_dir.join("node_modules").exists();
+    let expected_marker = format!("{package_manager}:{current_lock_hash}");
+
+    if !node_modules_exists || prev_marker.as_deref() != Some(expected_marker.as_str()) {
+        let install_args: Vec<&str> = if package_manager == "npm" {
+            if lock_path.exists() {
+                vec!["ci"]
+            } else {
+                vec!["install", "--no-audit", "--no-fund"]
+            }
+        } else if lock_path.exists() {
+            vec!["install", "--frozen-lockfile"]
+        } else {
+            vec!["install"]
+        };
+        sink.log(
+            "system",
+            &format!(
+                "需要安装依赖（node_modules 存在={node_modules_exists}），执行 `{} {}`...",
+                package_manager,
+                install_args.join(" ")
+            ),
+        );
+        let code = run_pkg_command(&wt_dir, package_manager, &install_args, sink)
+            .map_err(|e| (None, e))?;
+        if code != 0 {
+            return Err((
+                Some(code),
+                AppError::Build(format!("依赖安装失败，退出码 {code}")),
+            ));
+        }
+        std::fs::write(&marker_path, &expected_marker)
+            .map_err(|e| (None, AppError::Io(e)))?;
+    } else {
+        sink.log("system", "依赖与锁文件校验一致，跳过依赖安装");
+    }
+
+    sink.log(
+        "system",
+        &format!("执行构建命令: {package_manager} run {script_name}"),
+    );
+    let build_code = run_pkg_command(&wt_dir, package_manager, &["run", script_name], sink)
+        .map_err(|e| (None, e))?;
+    if build_code != 0 {
+        return Err((
+            Some(build_code),
+            AppError::Build(format!(
+                "构建脚本 `{script_name}` 失败，退出码 {build_code}"
+            )),
+        ));
+    }
+
+    let out_path = wt_dir.join(out_dir_rel);
+    if !out_path.exists() || !out_path.is_dir() {
+        return Err((
+            Some(build_code),
+            AppError::Build(format!(
+                "构建完成但未找到输出目录 `{out_dir_rel}` ({})",
+                out_path.display()
+            )),
+        ));
+    }
+    if !out_path.join("index.html").exists() {
+        return Err((
+            Some(build_code),
+            AppError::Build(format!(
+                "输出目录 `{out_dir_rel}` 缺少入口文件 `index.html`，拒绝归档"
+            )),
+        ));
+    }
+
+    sink.log("system", "正在归档构建产物并计算 SHA-256 校验清单...");
+    let artifact = archive_build_output(
+        paths,
+        project_id,
+        project_name,
+        environment_id,
+        environment_name,
+        branch_name,
+        commit_meta,
+        script_name,
+        package_manager,
+        out_dir_rel,
+        &out_path,
+    )
+    .map_err(|e| (Some(build_code), e))?;
+
+    db.insert_artifact(&artifact)
+        .map_err(|e| (Some(build_code), e))?;
+
+    sink.log(
+        "system",
+        &format!(
+            "产物归档完成: {} 文件，总计 {} 字节 | SHA256={} | {}",
+            artifact.file_count,
+            artifact.total_bytes,
+            &artifact.archive_sha256[..12],
+            artifact.archive_path
+        ),
+    );
+    Ok(artifact)
+}
+
+fn resolve_pkg_executable(pkg_mgr: &str) -> &'static str {
+    #[cfg(windows)]
+    {
+        if pkg_mgr == "npm" {
+            "npm.cmd"
+        } else {
+            "pnpm.cmd"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if pkg_mgr == "npm" {
+            "npm"
+        } else {
+            "pnpm"
+        }
+    }
+}
+
+fn run_pkg_command<S: LogSink>(
+    cwd: &Path,
+    pkg_mgr: &str,
+    args: &[&str],
+    sink: &S,
+) -> AppResult<i32> {
+    let bin = resolve_pkg_executable(pkg_mgr);
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Build(format!("无法启动 `{bin}`: {e}")))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    std::thread::scope(|scope| {
+        if let Some(out) = stdout {
+            scope.spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    sink.log("stdout", &line);
+                }
+            });
+        }
+        if let Some(err) = stderr {
+            scope.spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    sink.log("stderr", &line);
+                }
+            });
+        }
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| AppError::Build(format!("等待 `{bin}` 进程失败: {e}")))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn archive_build_output(
+    paths: &BuildPaths,
+    project_id: &str,
+    project_name: &str,
+    environment_id: &str,
+    environment_name: &str,
+    branch: &str,
+    commit_meta: &crate::models::BranchInfo,
+    script_name: &str,
+    package_manager: &str,
+    out_dir_rel: &str,
+    out_dir: &Path,
+) -> AppResult<ArtifactRecord> {
+    let artifact_id = Uuid::new_v4().to_string();
+    let built_at = Utc::now();
+    let ts_folder = built_at.format("%Y%m%d-%H%M%S").to_string();
+
+    let proj_slug = sanitize_slug(project_name);
+    let env_slug = sanitize_slug(script_name);
+    let bundle_dir = paths
+        .artifacts_dir
+        .join(proj_slug)
+        .join(env_slug)
+        .join(format!("{}_{}_{}", ts_folder, commit_meta.short_sha, &artifact_id[..8]));
+    std::fs::create_dir_all(&bundle_dir)?;
+
+    let archive_path = bundle_dir.join("payload.tar.gz");
+    let manifest_path = bundle_dir.join("manifest.json");
+
+    let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    {
+        let tar_gz = File::create(&archive_path)?;
+        let enc = GzEncoder::new(tar_gz, Compression::default());
+        let mut tar = tar::Builder::new(enc);
+
+        let mut entries: Vec<PathBuf> = WalkDir::new(out_dir)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        entries.sort();
+
+        for file_path in entries {
+            let rel = file_path
+                .strip_prefix(out_dir)
+                .map_err(|e| AppError::Build(format!("计算产物相对路径失败: {e}")))?;
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+
+            let meta = std::fs::metadata(&file_path)?;
+            let bytes = meta.len();
+            total_bytes += bytes;
+            let sha = sha256_file(&file_path)?;
+
+            tar.append_path_with_name(&file_path, &rel_posix)?;
+            files.push(ArtifactFileEntry {
+                rel_path: rel_posix,
+                bytes,
+                sha256: sha,
+            });
+        }
+        let enc = tar.into_inner()?;
+        enc.finish()?;
+    }
+
+    if files.is_empty() {
+        return Err(AppError::Build("构建输出目录为空，未归档任何文件".into()));
+    }
+
+    let archive_sha256 = sha256_file(&archive_path)?;
+    let built_at_iso = built_at.to_rfc3339();
+
+    let manifest = ArtifactManifest {
+        artifact_id: artifact_id.clone(),
+        project_id: project_id.to_string(),
+        project_name: project_name.to_string(),
+        environment_id: environment_id.to_string(),
+        environment_name: environment_name.to_string(),
+        branch: branch.to_string(),
+        commit_sha: commit_meta.commit_sha.clone(),
+        commit_short_sha: commit_meta.short_sha.clone(),
+        commit_message: commit_meta.subject.clone(),
+        commit_author: commit_meta.author.clone(),
+        script_name: script_name.to_string(),
+        package_manager: package_manager.to_string(),
+        out_dir: out_dir_rel.to_string(),
+        built_at: built_at_iso.clone(),
+        archive_sha256: archive_sha256.clone(),
+        file_count: files.len(),
+        total_bytes,
+        files,
+    };
+
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    Ok(ArtifactRecord {
+        id: artifact_id,
+        project_id: project_id.to_string(),
+        environment_id: environment_id.to_string(),
+        branch: branch.to_string(),
+        commit_sha: commit_meta.commit_sha.clone(),
+        commit_short_sha: commit_meta.short_sha.clone(),
+        commit_message: commit_meta.subject.clone(),
+        commit_author: commit_meta.author.clone(),
+        script_name: script_name.to_string(),
+        package_manager: package_manager.to_string(),
+        archive_path: archive_path.to_string_lossy().to_string(),
+        manifest_path: manifest_path.to_string_lossy().to_string(),
+        archive_sha256,
+        file_count: manifest.file_count as i64,
+        total_bytes: total_bytes as i64,
+        built_at: built_at_iso,
+    })
+}
+
+pub fn sha256_file(path: &Path) -> AppResult<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn sanitize_slug(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{EnvironmentInput, SaveProjectWithEnvsInput};
+    use tempfile::TempDir;
+
+    struct VecSink {
+        logs: Mutex<Vec<String>>,
+    }
+    impl VecSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                logs: Mutex::new(Vec::new()),
+            })
+        }
+    }
+    impl LogSink for VecSink {
+        fn log(&self, _stream: &str, line: &str) {
+            self.logs.lock().unwrap().push(line.to_string());
+        }
+        fn finish(&self, _status: &str, _exit_code: Option<i32>) {}
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run(&["init", "-b", "master"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial commit"]);
+    }
+
+    #[test]
+    fn builds_isolated_worktree_and_fails_when_script_missing() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("demo-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(
+            repo_dir.join("package.json"),
+            r#"{
+                "name": "demo-repo",
+                "scripts": {
+                    "build": "node -e \"console.log('generic')\"",
+                    "build:207": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/index.html','<h1>207</h1>');\""
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("package-lock.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo_dir.join("node_modules")).unwrap();
+        init_git_repo(&repo_dir);
+
+        let data_dir = tmp.path().join("app-data");
+        let db = Database::open(&data_dir.join("fe.db")).unwrap();
+        let locks = TaskLocks::default();
+        let paths = BuildPaths {
+            worktrees_dir: data_dir.join("worktrees"),
+            artifacts_dir: data_dir.join("artifacts"),
+            logs_dir: data_dir.join("logs"),
+        };
+
+        let proj = db
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "demo-repo".into(),
+                repo_path: repo_dir.to_string_lossy().to_string(),
+                remote_name: "origin".into(),
+                package_manager: "npm".into(),
+                detected_package_manager: "npm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![
+                    EnvironmentInput {
+                        id: None,
+                        script_name: "build:207".into(),
+                        display_name: "207".into(),
+                        is_prod: false,
+                        out_dir: "dist".into(),
+                        default_branch: None,
+                        server_id: None,
+                        remote_dir: None,
+                        health_check_url: None,
+                        enabled: true,
+                        sort_order: 0,
+                    },
+                    EnvironmentInput {
+                        id: None,
+                        script_name: "build:missing".into(),
+                        display_name: "missing".into(),
+                        is_prod: false,
+                        out_dir: "dist".into(),
+                        default_branch: None,
+                        server_id: None,
+                        remote_dir: None,
+                        health_check_url: None,
+                        enabled: true,
+                        sort_order: 1,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let envs = db.list_environments(&proj.id).unwrap();
+        let env207 = envs.iter().find(|e| e.script_name == "build:207").unwrap();
+        let env_missing = envs
+            .iter()
+            .find(|e| e.script_name == "build:missing")
+            .unwrap();
+
+        // 1. Valid script builds & archives
+        let (_task, art) = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env207.id,
+            "master",
+            "master",
+            "tester",
+            |_, _| Ok(VecSink::new()),
+        )
+        .unwrap();
+        assert!(Path::new(&art.archive_path).exists());
+        assert!(Path::new(&art.manifest_path).exists());
+        assert_eq!(art.branch, "master");
+        assert_eq!(art.file_count, 1);
+        // Ensure original repo has NO dist/ created
+        assert!(!repo_dir.join("dist").exists());
+
+        // 2. Missing script errors without falling back to `build`
+        let res = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env_missing.id,
+            "master",
+            "master",
+            "tester",
+            |_, _| Ok(VecSink::new()),
+        );
+        assert!(res.is_err());
+    }
+}

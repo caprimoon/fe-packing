@@ -1,0 +1,401 @@
+export interface BranchInfo {
+  name: string
+  full_ref: string
+  commit_sha: string
+  short_sha: string
+  subject: string
+  author: string
+  committed_at: string
+  is_remote: boolean
+  ahead_count: number
+  behind_count: number
+  has_local: boolean
+  has_remote: boolean
+  local_sha: string | null
+  remote_sha: string | null
+}
+
+export interface BranchRefreshResult {
+  project_id: string
+  remote_name: string
+  online: boolean
+  fetched_at: string
+  fetch_error: string | null
+  branches: BranchInfo[]
+}
+
+export interface BranchPullResult {
+  project_id: string
+  branch_name: string
+  message: string
+  fetched_at: string
+  branches: BranchInfo[]
+}
+
+export interface ScannedScript {
+  script_name: string
+  command: string
+  default_label: string
+  suggested_prod: boolean
+}
+
+export interface ProjectScanResult {
+  repo_path: string
+  package_name: string
+  icon_data_url: string | null
+  package_manager_field: string | null
+  detected_package_manager: 'pnpm' | 'npm' | string
+  detection_reason: string
+  lockfiles: string[]
+  has_multiple_lockfiles: boolean
+  is_git_repo: boolean
+  remotes: string[]
+  default_remote: string
+  branches: BranchInfo[]
+  default_branch: string
+  scripts: ScannedScript[]
+  out_dir_hint: string
+}
+
+export interface ProjectRecord {
+  id: string
+  name: string
+  repo_path: string
+  icon_data_url: string | null
+  remote_name: string
+  package_manager: 'pnpm' | 'npm' | string
+  detected_package_manager: string
+  default_branch: string
+  last_branches: BranchInfo[]
+  last_fetched_at: string | null
+  pinned: boolean
+  pinned_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ServerProfile {
+  id: string
+  name: string
+  host: string
+  port: number
+  username: string
+  auth_type: 'password' | 'private_key' | 'agent' | string
+  has_secret: boolean
+  private_key_path: string | null
+  host_fingerprint: string | null
+  remark: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SaveServerInput {
+  id?: string | null
+  name: string
+  host: string
+  port: number
+  username: string
+  auth_type: string
+  secret?: string | null
+  keep_existing_secret?: boolean | null
+  private_key_path?: string | null
+  host_fingerprint?: string | null
+  remark?: string | null
+}
+
+export interface ReleaseMetadata {
+  project_id: string
+  project_name: string
+  environment_id: string
+  environment_name: string
+  branch: string
+  commit_sha: string
+  commit_short_sha: string
+  script_name: string
+  artifact_id: string
+  archive_sha256: string
+  deployed_at: string
+  operator: string
+}
+
+export interface RemoteDirState {
+  exists: boolean
+  has_index_html: boolean
+  release: ReleaseMetadata | null
+}
+
+export interface RemoteInspectResult {
+  environment_id: string
+  checked_at: string
+  reachable: boolean
+  error: string | null
+  parent_writable: boolean
+  current: RemoteDirState
+  staging: RemoteDirState
+  previous: RemoteDirState
+  health_http_ok: boolean | null
+  health_http_status: number | null
+}
+
+export interface EnvironmentRecord {
+  id: string
+  project_id: string
+  script_name: string
+  display_name: string
+  is_prod: boolean
+  out_dir: string
+  default_branch: string | null
+  server_id: string | null
+  remote_dir: string | null
+  health_check_url: string | null
+  enabled: boolean
+  sort_order: number
+  last_remote_status: RemoteInspectResult | null
+  last_checked_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface EnvironmentInput {
+  id?: string | null
+  script_name: string
+  display_name: string
+  is_prod: boolean
+  out_dir: string
+  default_branch?: string | null
+  server_id?: string | null
+  remote_dir?: string | null
+  health_check_url?: string | null
+  enabled: boolean
+  sort_order: number
+}
+
+export interface SaveProjectWithEnvsInput {
+  id?: string | null
+  name: string
+  repo_path: string
+  remote_name: string
+  package_manager: string
+  detected_package_manager: string
+  default_branch: string
+  branches: BranchInfo[]
+  environments: EnvironmentInput[]
+}
+
+export interface ArtifactFileEntry {
+  rel_path: string
+  bytes: number
+  sha256: string
+}
+
+export interface ArtifactManifest {
+  artifact_id: string
+  project_id: string
+  project_name: string
+  environment_id: string
+  environment_name: string
+  branch: string
+  commit_sha: string
+  commit_short_sha: string
+  commit_message: string
+  commit_author: string
+  script_name: string
+  package_manager: string
+  out_dir: string
+  built_at: string
+  archive_sha256: string
+  file_count: number
+  total_bytes: number
+  files: ArtifactFileEntry[]
+}
+
+export interface ArtifactRecord {
+  id: string
+  project_id: string
+  environment_id: string
+  branch: string
+  commit_sha: string
+  commit_short_sha: string
+  commit_message: string
+  commit_author: string
+  script_name: string
+  package_manager: string
+  archive_path: string
+  manifest_path: string
+  archive_sha256: string
+  file_count: number
+  total_bytes: number
+  built_at: string
+}
+
+export interface TaskRecord {
+  id: string
+  project_id: string
+  environment_id: string
+  task_type: 'build' | 'deploy' | 'rollback' | string
+  status: 'running' | 'success' | 'failed' | string
+  branch: string | null
+  commit_sha: string | null
+  artifact_id: string | null
+  operator: string
+  command_summary: string
+  exit_code: number | null
+  log_path: string
+  remote_version_before: string | null
+  remote_version_after: string | null
+  error_message: string | null
+  started_at: string
+  finished_at: string | null
+  duration_ms: number | null
+}
+
+export interface TaskLogEvent {
+  task_id: string
+  environment_id: string
+  stream: 'system' | 'stdout' | 'stderr' | string
+  line: string
+  timestamp: string
+  done: boolean
+  status: string | null
+  exit_code: number | null
+}
+
+export interface ConnectionTestResult {
+  ok: boolean
+  message: string
+  host_fingerprint: string | null
+  key_type: string | null
+  requires_fingerprint_trust: boolean
+}
+
+export interface ImportSummary {
+  servers_added: number
+  servers_updated: number
+  servers_skipped: number
+  projects_added: number
+  projects_updated: number
+  projects_skipped: number
+  environments_added: number
+  environments_updated: number
+  environments_skipped: number
+}
+
+export interface NginxRootCandidate {
+  path: string
+  port: string
+  server_name: string | null
+  location: string | null
+  directive: string
+}
+
+export interface AppPathsInfo {
+  data_dir: string
+  db_path: string
+  artifacts_dir: string
+  worktrees_dir: string
+  logs_dir: string
+  current_user: string
+}
+
+export interface AppSettings {
+  system_notifications_enabled: boolean
+  wecom_enabled: boolean
+  wecom_mode: 'aibot_ws' | 'webhook' | string
+  wecom_ws_url: string
+  wecom_bot_id: string
+  wecom_has_secret: boolean
+  wecom_chat_type: number
+  wecom_chat_id: string
+  wecom_has_webhook_url: boolean
+  wecom_webhook_preview: string | null
+  wecom_notify_on_deploy: boolean
+  wecom_notify_on_rollback: boolean
+  github_repo: string
+  github_proxy_url: string
+  auto_check_updates: boolean
+}
+
+export interface SaveAppSettingsInput {
+  system_notifications_enabled: boolean
+  wecom_enabled: boolean
+  wecom_mode: 'aibot_ws' | 'webhook' | string
+  wecom_ws_url: string
+  wecom_bot_id: string
+  wecom_secret?: string | null
+  keep_existing_wecom_secret?: boolean | null
+  wecom_chat_type: number
+  wecom_chat_id: string
+  wecom_webhook_url?: string | null
+  keep_existing_wecom_webhook?: boolean | null
+  wecom_notify_on_deploy: boolean
+  wecom_notify_on_rollback: boolean
+  github_repo?: string | null
+  github_proxy_url?: string | null
+  auto_check_updates?: boolean | null
+}
+
+export interface AppVersionInfo {
+  version: string
+  install_mode: 'portable' | 'nsis' | string
+  exe_path: string
+  github_repo: string
+  github_proxy_url: string
+  auto_check_updates: boolean
+}
+
+export interface GitHubReleaseAsset {
+  name: string
+  size: number
+  download_url: string
+}
+
+export interface GitHubReleaseEntry {
+  tag_name: string
+  version: string
+  name: string
+  body: string
+  html_url: string
+  published_at: string
+  prerelease: boolean
+  is_current: boolean
+  is_newer: boolean
+  recommended_asset: GitHubReleaseAsset | null
+  checksum_asset: GitHubReleaseAsset | null
+  assets: GitHubReleaseAsset[]
+}
+
+export interface UpdateCheckResult {
+  current_version: string
+  install_mode: 'portable' | 'nsis' | string
+  github_repo: string
+  has_update: boolean
+  latest_release: GitHubReleaseEntry | null
+  releases: GitHubReleaseEntry[]
+  checked_at: string
+}
+
+export interface UpdateProgressEvent {
+  stage: 'downloading' | 'verifying' | 'installing' | string
+  downloaded_bytes: number
+  total_bytes: number | null
+  percent: number
+  message: string
+}
+
+export interface WecomTestResult {
+  ok: boolean
+  message: string
+}
+
+export interface WecomCaptureResult {
+  chat_id: string
+  chat_type: number
+  sender_userid: string | null
+  event_summary: string
+}
+
+export interface WecomNotifyResult {
+  sent: boolean
+  skipped: boolean
+  message: string
+}
