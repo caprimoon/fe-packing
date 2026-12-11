@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ShieldCheck, AlertTriangle, CheckCircle2 } from 'lucide-vue-next'
+import { open as openDirectoryDialog } from '@tauri-apps/plugin-dialog'
+import { ShieldCheck, AlertTriangle, CheckCircle2, Sparkles } from 'lucide-vue-next'
 import TopWorkbenchBar from '@/components/TopWorkbenchBar.vue'
 import ProjectRail from '@/components/ProjectRail.vue'
 import EnvironmentRail from '@/components/EnvironmentRail.vue'
@@ -17,6 +18,7 @@ import QuickSearchDialog from '@/components/QuickSearchDialog.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Button from '@/components/ui/Button.vue'
 import { api } from '@/lib/api'
+import { isUnboundRepoPath } from '@/lib/utils'
 import type {
   AppSettings,
   AppVersionInfo,
@@ -93,14 +95,22 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.0')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.3')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
+const dismissedUpdateTag = ref<string | null>(null)
+const showUpdateBanner = computed(() => {
+  const latestTag = updateCheckResult.value?.latest_release?.tag_name
+  return Boolean(hasAppUpdate.value && latestTag && latestTag !== dismissedUpdateTag.value)
+})
 const systemNotificationsEnabled = computed(
   () => appSettings.value?.system_notifications_enabled ?? true,
 )
 const wecomEnabled = computed(() => appSettings.value?.wecom_enabled ?? false)
 let toastSuccessTimer: ReturnType<typeof setTimeout> | null = null
 let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let autoUpdateInterval: ReturnType<typeof setInterval> | null = null
+let lastAutoUpdateCheckAt = 0
+let autoUpdateChecking = false
 
 function showSuccessToast(msg: string, durationMs = 4500) {
   toastSuccess.value = msg
@@ -190,8 +200,30 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
+async function runBackgroundUpdateCheck(force = false) {
+  if (!(appSettings.value?.auto_check_updates ?? true) || autoUpdateChecking) return
+  const now = Date.now()
+  if (!force && now - lastAutoUpdateCheckAt < 10 * 60 * 1000) return
+
+  autoUpdateChecking = true
+  lastAutoUpdateCheckAt = now
+  try {
+    const res = await api.checkForUpdates()
+    updateCheckResult.value = res
+  } catch {
+    // Background update check stays silent on transient network failures
+  } finally {
+    autoUpdateChecking = false
+  }
+}
+
+function handleWindowFocus() {
+  void runBackgroundUpdateCheck(false)
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown)
+  window.addEventListener('focus', handleWindowFocus)
   unlistenLog = await api.onTaskLog((evt) => {
     logs.value.push(evt)
     if (evt.done) {
@@ -219,20 +251,20 @@ onMounted(async () => {
 
   if (appSettings.value?.auto_check_updates ?? true) {
     autoUpdateTimer = setTimeout(() => {
-      void api
-        .checkForUpdates()
-        .then((res) => {
-          updateCheckResult.value = res
-        })
-        .catch(() => {})
+      void runBackgroundUpdateCheck(true)
     }, 1500)
   }
+  autoUpdateInterval = setInterval(() => {
+    void runBackgroundUpdateCheck(true)
+  }, 30 * 60 * 1000)
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
+  window.removeEventListener('focus', handleWindowFocus)
   if (toastSuccessTimer) clearTimeout(toastSuccessTimer)
   if (autoUpdateTimer) clearTimeout(autoUpdateTimer)
+  if (autoUpdateInterval) clearInterval(autoUpdateInterval)
   if (unlistenLog) unlistenLog()
 })
 
@@ -399,11 +431,75 @@ async function handleProjectSaved(proj: ProjectRecord) {
 }
 
 async function handleDeleteProject(proj: ProjectRecord) {
-  await api.deleteProject(proj.id)
-  if (selectedProjectId.value === proj.id) {
-    selectedProjectId.value = null
+  toastError.value = null
+  try {
+    await api.deleteProject(proj.id)
+    if (selectedProjectId.value === proj.id) {
+      selectedProjectId.value = null
+    }
+    await loadAllData()
+    showSuccessToast(`已移除项目配置：${proj.name}`, 2500)
+  } catch (err) {
+    toastError.value = String(err)
   }
-  await loadAllData()
+}
+
+async function handleDeleteProjectsBatch(targets: ProjectRecord[]) {
+  if (targets.length === 0) return
+  toastError.value = null
+  try {
+    const deletedCount = await api.deleteProjectsBatch(targets.map((p) => p.id))
+    if (selectedProjectId.value && targets.some((p) => p.id === selectedProjectId.value)) {
+      selectedProjectId.value = null
+      selectedEnvironmentId.value = null
+    }
+    await loadAllData()
+    showSuccessToast(`已批量移除 ${deletedCount} 个项目配置（未删除本地源码）`, 3500)
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleRebindProject(proj: ProjectRecord) {
+  toastError.value = null
+  try {
+    const selected = await openDirectoryDialog({
+      directory: true,
+      multiple: false,
+      title: `选择项目「${proj.name}」对应的本机前端源码目录`,
+    })
+    if (!selected || Array.isArray(selected)) return
+    const updated = await api.rebindProjectRepoPath(proj.id, selected)
+    await loadAllData()
+    await selectProject(updated.id, selectedEnvironmentId.value ?? undefined)
+    showSuccessToast(`已绑定目录：${updated.name} -> ${updated.repo_path}`, 3500)
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleAutoBindProjects() {
+  toastError.value = null
+  try {
+    const selected = await openDirectoryDialog({
+      directory: true,
+      multiple: false,
+      title: '选择存放前端项目的父级文件夹（按项目名自动批量绑定）',
+    })
+    if (!selected || Array.isArray(selected)) return
+    const res = await api.autoBindUnboundProjects(selected)
+    await loadAllData()
+    if (res.bound_count > 0) {
+      showSuccessToast(
+        `已自动绑定 ${res.bound_count} 个项目（${res.bound_projects.join('、')}）`,
+        4500,
+      )
+    } else {
+      toastError.value = '所选父目录下未匹配到未绑定的同名项目文件夹'
+    }
+  } catch (err) {
+    toastError.value = String(err)
+  }
 }
 
 async function handleTogglePinProject(proj: ProjectRecord) {
@@ -685,6 +781,35 @@ async function handleViewTaskLog(task: TaskRecord) {
       @open-storage="storageDialogOpen = true"
     />
 
+    <!-- Auto-discovered App Update Banner -->
+    <div
+      v-if="showUpdateBanner"
+      class="flex items-center justify-between border-b border-emerald-300 bg-emerald-50 px-4 py-1.5 text-xs text-emerald-900"
+    >
+      <div class="flex items-center gap-2">
+        <Sparkles class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+        <span>
+          检测到新版本 <strong>{{ updateCheckResult?.latest_release?.tag_name }}</strong>（当前 v{{ appVersion }}），支持在线更新并自动重启。
+        </span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="rounded bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700 cursor-pointer"
+          @click="updateDialogOpen = true"
+        >
+          查看更新日志 / 立即更新
+        </button>
+        <button
+          type="button"
+          class="text-[11px] text-emerald-800 hover:underline cursor-pointer"
+          @click="dismissedUpdateTag = updateCheckResult?.latest_release?.tag_name ?? null"
+        >
+          稍后提醒
+        </button>
+      </div>
+    </div>
+
     <!-- Error Toast Banner -->
     <div
       v-if="toastError"
@@ -729,6 +854,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @select-project="(id) => selectProject(id)"
         @open-add-project="openAddProject"
         @toggle-pin="handleTogglePinProject"
+        @delete-projects="handleDeleteProjectsBatch"
       />
 
       <EnvironmentRail
@@ -739,6 +865,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @select-env="selectEnvironment"
         @edit-env="openEditEnv"
         @rescan-project="openRescanProject"
+        @rebind-project="handleRebindProject"
         @delete-project="handleDeleteProject"
       />
 
@@ -778,6 +905,8 @@ async function handleViewTaskLog(task: TaskRecord) {
         @open-output-dir="handleOpenOutputDir"
         @compare-remote-diff="handleCompareRemoteDiff"
         @delete-artifact="handleDeleteArtifact"
+        @rebind-project="handleRebindProject"
+        @auto-bind-projects="handleAutoBindProjects"
       />
     </div>
 
@@ -786,7 +915,7 @@ async function handleViewTaskLog(task: TaskRecord) {
       v-model:open="addProjectOpen"
       :existing-project="rescanTargetProject"
       :existing-environments="rescanTargetProject ? currentEnvironments : []"
-      :existing-repo-paths="projects.map((p) => p.repo_path)"
+      :existing-repo-paths="projects.filter((p) => !isUnboundRepoPath(p.repo_path)).map((p) => p.repo_path)"
       @saved="handleProjectSaved"
     />
 

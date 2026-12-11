@@ -38,7 +38,7 @@ import type {
   TaskLogEvent,
   TaskRecord,
 } from '@/types/ipc'
-import { formatBytes, formatDuration, formatTime } from '@/lib/utils'
+import { formatBytes, formatDuration, formatTime, isUnboundRepoPath } from '@/lib/utils'
 
 const props = defineProps<{
   project: ProjectRecord | null
@@ -79,6 +79,8 @@ const emit = defineEmits<{
   (e: 'open-output-dir', artifactId: string | null): void
   (e: 'compare-remote-diff', artifact: ArtifactRecord): void
   (e: 'delete-artifact', artifact: ArtifactRecord): void
+  (e: 'rebind-project', project: ProjectRecord): void
+  (e: 'auto-bind-projects'): void
 }>()
 
 const activeTab = ref<'workspace' | 'history'>('workspace')
@@ -146,6 +148,9 @@ function isLiveRemoteArtifact(art: ArtifactRecord): boolean {
 const isBuilding = computed(() => props.busy && props.activeTaskType === 'build')
 const isDeploying = computed(() => props.busy && props.activeTaskType === 'deploy')
 const isRollingBack = computed(() => props.busy && props.activeTaskType === 'rollback')
+const isProjectUnbound = computed(() =>
+  props.project ? isUnboundRepoPath(props.project.repo_path) : false,
+)
 
 const hasBranchDiff = computed(() => {
   if (!props.branch) return false
@@ -301,7 +306,7 @@ const canRollback = computed(() => {
             variant="outline"
             size="sm"
             class="h-7 px-2.5"
-            :disabled="refreshingBranches || pullingBranch"
+            :disabled="isProjectUnbound || refreshingBranches || pullingBranch"
             title="执行 git fetch 刷新远端最新提交与差异（不修改本地工作区文件）"
             @click="emit('refresh-branches')"
           >
@@ -367,6 +372,40 @@ const canRollback = computed(() => {
 
       <!-- Workspace Tab -->
       <div v-if="activeTab === 'workspace'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <!-- Unbound Local Repo Directory Banner -->
+        <section
+          v-if="isProjectUnbound"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+        >
+          <div class="flex items-start gap-2.5">
+            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <div class="space-y-0.5">
+              <div class="font-semibold">该项目通过配置导入，尚未绑定本机源码目录</div>
+              <div class="text-[11px] text-amber-800/90">
+                打包脚本、目标服务器与远端部署路径已就绪；请先选择你电脑上该仓库的实际文件夹，或选择父目录自动批量绑定所有同名项目。
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <Button
+              variant="default"
+              size="sm"
+              @click="emit('rebind-project', project)"
+            >
+              <FolderOpen class="h-3.5 w-3.5" />
+              <span>绑定此项目目录</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="border-amber-300 bg-card text-amber-900 hover:bg-amber-100"
+              @click="emit('auto-bind-projects')"
+            >
+              <span>按父目录批量绑定</span>
+            </Button>
+          </div>
+        </section>
+
         <!-- Remote Target & Live Status Strip -->
         <section class="rounded-lg border border-border bg-card p-4 shadow-2xs">
           <div class="flex flex-wrap items-start justify-between gap-3">
@@ -497,7 +536,11 @@ const canRollback = computed(() => {
                   在临时 git worktree 按精确 Commit SHA 打包，绝不修改业务仓库工作区
                 </p>
               </div>
-              <Button variant="default" :disabled="busy || !branch" @click="emit('start-build')">
+              <Button
+                variant="default"
+                :disabled="busy || isProjectUnbound || !branch"
+                @click="emit('start-build')"
+              >
                 <Loader2 v-if="isBuilding" class="h-3.5 w-3.5 animate-spin" />
                 <Hammer v-else class="h-3.5 w-3.5" />
                 <span>{{ isBuilding ? '构建中...' : '开始构建' }}</span>

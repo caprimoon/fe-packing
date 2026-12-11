@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { save as saveFileDialog } from '@tauri-apps/plugin-dialog'
-import { AlertCircle, Check, Copy, Download, Loader2, Upload } from 'lucide-vue-next'
+import { open as openDirectoryDialog, save as saveFileDialog } from '@tauri-apps/plugin-dialog'
+import { AlertCircle, Check, Copy, Download, FolderOpen, Loader2, Upload } from 'lucide-vue-next'
 import Dialog from '@/components/ui/Dialog.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
 import Checkbox from '@/components/ui/Checkbox.vue'
 import { api } from '@/lib/api'
-import type { ImportSummary } from '@/types/ipc'
+import type { AutoBindResult, ImportSummary } from '@/types/ipc'
 
 const open = defineModel<boolean>('open', { required: true })
 
@@ -20,6 +20,7 @@ const tab = ref<'export' | 'import'>('export')
 // Export state
 const exportMode = ref<'masked' | 'encrypted' | 'plaintext'>('encrypted')
 const exportPassphrase = ref('')
+const includeRepoPaths = ref(false)
 const confirmPlaintext = ref(false)
 const exportedJson = ref('')
 const exporting = ref(false)
@@ -35,12 +36,15 @@ const mergeStrategy = ref<'upsert' | 'skip_existing'>('upsert')
 const importing = ref(false)
 const importSummary = ref<ImportSummary | null>(null)
 const importError = ref<string | null>(null)
+const bindingBatch = ref(false)
+const autoBindResult = ref<AutoBindResult | null>(null)
 
 watch(open, (val) => {
   if (!val) return
   exportError.value = null
   importError.value = null
   importSummary.value = null
+  autoBindResult.value = null
   savedFilePath.value = null
   copied.value = false
 })
@@ -57,6 +61,7 @@ async function handleExport() {
     exportedJson.value = await api.exportConfigJson(
       exportMode.value,
       exportMode.value === 'encrypted' ? exportPassphrase.value : null,
+      includeRepoPaths.value,
     )
   } catch (err) {
     exportError.value = String(err)
@@ -108,6 +113,7 @@ function handleFileInput(evt: Event) {
 async function handleImport() {
   importError.value = null
   importSummary.value = null
+  autoBindResult.value = null
   if (!importJson.value.trim()) {
     importError.value = '请先粘贴配置 JSON 或选择配置文件'
     return
@@ -125,6 +131,26 @@ async function handleImport() {
     importError.value = String(err)
   } finally {
     importing.value = false
+  }
+}
+
+async function handleAutoBindParentDir() {
+  importError.value = null
+  bindingBatch.value = true
+  try {
+    const selected = await openDirectoryDialog({
+      directory: true,
+      multiple: false,
+      title: '选择存放本机前端项目的父级文件夹（按项目名自动匹配绑定）',
+    })
+    if (!selected || Array.isArray(selected)) return
+    const res = await api.autoBindUnboundProjects(selected)
+    autoBindResult.value = res
+    emit('imported')
+  } catch (err) {
+    importError.value = String(err)
+  } finally {
+    bindingBatch.value = false
   }
 }
 </script>
@@ -198,6 +224,13 @@ async function handleImport() {
           <span>我已知晓导出的 JSON 将包含明文 SSH 密码，并会妥善保管</span>
         </div>
 
+        <label class="flex items-center gap-2 rounded border border-border bg-muted/40 px-3 py-2 text-foreground cursor-pointer select-none">
+          <Checkbox v-model="includeRepoPaths" />
+          <span>
+            包含本机项目目录路径（默认关闭，分享给同事时无需勾选，仅导出项目打包配置、服务器与远端部署路径）
+          </span>
+        </label>
+
         <div class="flex items-center gap-2">
           <Button variant="default" :disabled="exporting" @click="handleExport">
             <Loader2 v-if="exporting" class="h-3.5 w-3.5 animate-spin" />
@@ -248,7 +281,7 @@ async function handleImport() {
               v-model="mergeStrategy"
               class="h-8 w-full rounded-md border border-input bg-card px-2.5 text-xs text-foreground"
             >
-              <option value="upsert">覆盖更新同 ID / 同路径配置</option>
+              <option value="upsert">按项目名 / 服务器自动匹配并更新配置（保留本机项目目录）</option>
               <option value="skip_existing">仅新增，跳过已存在项</option>
             </select>
           </div>
@@ -283,11 +316,46 @@ async function handleImport() {
 
         <div
           v-if="importSummary"
-          class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-emerald-800"
+          class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-emerald-800 space-y-2"
         >
-          导入完成：服务器 +{{ importSummary.servers_added }} / 更新 {{ importSummary.servers_updated }} / 跳过 {{ importSummary.servers_skipped }}；
-          项目 +{{ importSummary.projects_added }} / 更新 {{ importSummary.projects_updated }} / 跳过 {{ importSummary.projects_skipped }}；
-          环境 +{{ importSummary.environments_added }} / 更新 {{ importSummary.environments_updated }} / 跳过 {{ importSummary.environments_skipped }}。
+          <div>
+            导入完成：服务器 +{{ importSummary.servers_added }} / 更新 {{ importSummary.servers_updated }} / 跳过 {{ importSummary.servers_skipped }}；
+            项目 +{{ importSummary.projects_added }} / 更新 {{ importSummary.projects_updated }} / 跳过 {{ importSummary.projects_skipped }}；
+            环境 +{{ importSummary.environments_added }} / 更新 {{ importSummary.environments_updated }} / 跳过 {{ importSummary.environments_skipped }}。
+          </div>
+
+          <div
+            v-if="(importSummary.projects_unbound ?? 0) > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-amber-900"
+          >
+            <span class="text-[11px]">
+              有 <strong>{{ importSummary.projects_unbound }}</strong> 个新导入项目尚未绑定本机源码目录，构建前需先绑定本机文件夹。
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 border-amber-300 bg-card text-amber-900 hover:bg-amber-100"
+              :disabled="bindingBatch"
+              @click="handleAutoBindParentDir"
+            >
+              <Loader2 v-if="bindingBatch" class="h-3 w-3 animate-spin" />
+              <FolderOpen v-else class="h-3 w-3" />
+              <span>选择本机代码父目录 · 批量自动绑定</span>
+            </Button>
+          </div>
+
+          <div
+            v-if="autoBindResult"
+            class="rounded border border-emerald-300 bg-card px-2.5 py-1.5 text-[11px] text-emerald-800"
+          >
+            自动匹配结果：已成功绑定 {{ autoBindResult.bound_count }} 个项目
+            <span v-if="autoBindResult.bound_projects.length > 0">
+              （{{ autoBindResult.bound_projects.join('、') }}）
+            </span>
+            <span v-if="autoBindResult.remaining_unbound > 0">
+              ；仍有 {{ autoBindResult.remaining_unbound }} 个项目未找到同名子目录，可在工作区单独绑定。
+            </span>
+          </div>
         </div>
 
         <Button variant="default" :disabled="importing" @click="handleImport">

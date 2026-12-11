@@ -6,6 +6,7 @@ import type {
   AppVersionInfo,
   ArtifactManifest,
   ArtifactRecord,
+  AutoBindResult,
   BranchInfo,
   BranchPullResult,
   BranchRefreshResult,
@@ -49,6 +50,12 @@ export const api = {
     defaultBranch: string
   }) => invoke<ProjectRecord>('update_project_settings', params),
   deleteProject: (projectId: string) => invoke<void>('delete_project', { projectId }),
+  deleteProjectsBatch: (projectIds: string[]) =>
+    invoke<number>('delete_projects_batch', { projectIds }),
+  rebindProjectRepoPath: (projectId: string, repoPath: string) =>
+    invoke<ProjectRecord>('rebind_project_repo_path', { projectId, repoPath }),
+  autoBindUnboundProjects: (parentDir: string) =>
+    invoke<AutoBindResult>('auto_bind_unbound_projects', { parentDir }),
   setProjectPinned: (projectId: string, pinned: boolean) =>
     invoke<ProjectRecord>('set_project_pinned', { projectId, pinned }),
   refreshProjectBranches: (projectId: string) =>
@@ -83,8 +90,11 @@ export const api = {
   scanServerNginxDirectories: (serverId: string) =>
     invoke<NginxRootCandidate[]>('scan_server_nginx_directories', { serverId }),
 
-  exportConfigJson: (mode: 'masked' | 'encrypted' | 'plaintext', passphrase: string | null) =>
-    invoke<string>('export_config_json', { mode, passphrase }),
+  exportConfigJson: (
+    mode: 'masked' | 'encrypted' | 'plaintext',
+    passphrase: string | null,
+    includeRepoPaths = false,
+  ) => invoke<string>('export_config_json', { mode, passphrase, includeRepoPaths }),
   importConfigJson: (
     jsonContent: string,
     passphrase: string | null,

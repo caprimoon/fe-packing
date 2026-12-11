@@ -17,9 +17,21 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
+
+pub const UNBOUND_REPO_PREFIX: &str = "__unbound__:";
+
+pub fn is_unbound_repo_path(repo_path: &str) -> bool {
+    let trimmed = repo_path.trim();
+    trimmed.is_empty() || trimmed.starts_with(UNBOUND_REPO_PREFIX)
+}
+
+pub fn make_unbound_repo_path(project_id: &str) -> String {
+    format!("{UNBOUND_REPO_PREFIX}{project_id}")
+}
 
 #[derive(Debug, Deserialize)]
 struct FinalShellConnectionEntry {
@@ -670,7 +682,11 @@ impl Database {
             let branches_json: String = row.get(7)?;
             let last_branches: Vec<BranchInfo> =
                 serde_json::from_str(&branches_json).unwrap_or_default();
-            let icon_data_url = load_project_favicon_data_url(Path::new(&repo_path));
+            let icon_data_url = if is_unbound_repo_path(&repo_path) {
+                None
+            } else {
+                load_project_favicon_data_url(Path::new(&repo_path))
+            };
             Ok(ProjectRecord {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -708,7 +724,11 @@ impl Database {
                 let branches_json: String = row.get(7)?;
                 let last_branches: Vec<BranchInfo> =
                     serde_json::from_str(&branches_json).unwrap_or_default();
-                let icon_data_url = load_project_favicon_data_url(Path::new(&repo_path));
+                let icon_data_url = if is_unbound_repo_path(&repo_path) {
+                    None
+                } else {
+                    load_project_favicon_data_url(Path::new(&repo_path))
+                };
                 Ok(ProjectRecord {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -1659,10 +1679,56 @@ impl Database {
         Ok(out)
     }
 
+    pub fn rebind_project_repo_path(
+        &self,
+        project_id: &str,
+        repo_path: &str,
+        branches: &[BranchInfo],
+    ) -> AppResult<ProjectRecord> {
+        let trimmed = repo_path.trim();
+        if is_unbound_repo_path(trimmed) {
+            return Err(AppError::Validation("项目本地目录路径不能为空".into()));
+        }
+        let path_obj = Path::new(trimmed);
+        if !path_obj.exists() || !path_obj.is_dir() {
+            return Err(AppError::NotFound(format!(
+                "所选项目目录不存在或不是文件夹: {trimmed}"
+            )));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let branches_json = serde_json::to_string(branches)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            let dup_name: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM projects WHERE id != ?1 AND LOWER(repo_path) = LOWER(?2) LIMIT 1",
+                    params![project_id, trimmed],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(name) = dup_name {
+                return Err(AppError::Validation(format!(
+                    "该本地目录已绑定到项目 `{name}`，请勿重复绑定"
+                )));
+            }
+
+            let affected = conn.execute(
+                "UPDATE projects SET repo_path = ?1, last_branches_json = ?2, updated_at = ?3 WHERE id = ?4",
+                params![trimmed, branches_json, now, project_id],
+            )?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!("未找到项目 `{project_id}`")));
+            }
+        }
+        self.get_project(project_id)
+    }
+
     pub fn export_config(
         &self,
         mode: &str,
         passphrase: Option<&str>,
+        include_repo_paths: bool,
     ) -> AppResult<String> {
         let secret_mode = match mode {
             "encrypted" => "encrypted",
@@ -1706,6 +1772,7 @@ impl Database {
                 environments.push(ExportEnvironmentEntry {
                     id: e.id,
                     project_id: e.project_id,
+                    project_name: Some(p.name.clone()),
                     script_name: e.script_name,
                     display_name: e.display_name,
                     is_prod: e.is_prod,
@@ -1718,10 +1785,15 @@ impl Database {
                     sort_order: e.sort_order,
                 });
             }
+            let exported_repo_path = if include_repo_paths && !is_unbound_repo_path(&p.repo_path) {
+                p.repo_path
+            } else {
+                String::new()
+            };
             projects.push(ExportProjectEntry {
                 id: p.id,
                 name: p.name,
-                repo_path: p.repo_path,
+                repo_path: exported_repo_path,
                 remote_name: p.remote_name,
                 package_manager: p.package_manager,
                 detected_package_manager: p.detected_package_manager,
@@ -1757,6 +1829,7 @@ impl Database {
             projects_added: 0,
             projects_updated: 0,
             projects_skipped: 0,
+            projects_unbound: 0,
             environments_added: 0,
             environments_updated: 0,
             environments_skipped: 0,
@@ -1789,14 +1862,30 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
+        // Remap imported IDs -> local matched IDs so cross-machine shares stay consistent
+        let mut server_id_map: HashMap<String, String> = HashMap::new();
         for (id, name, host, port, username, auth_type, enc_local, key_path, fp, remark) in prepared_servers {
-            let exists: bool = tx
+            let existing_id: Option<String> = tx
                 .query_row(
-                    "SELECT COUNT(1) FROM server_profiles WHERE id = ?1",
+                    "SELECT id FROM server_profiles WHERE id = ?1",
                     params![id],
-                    |r| r.get::<_, i64>(0),
-                )? > 0;
-            if exists && !upsert {
+                    |r| r.get(0),
+                )
+                .optional()?
+                .or(tx
+                    .query_row(
+                        "SELECT id FROM server_profiles
+                         WHERE LOWER(host) = LOWER(?1) AND port = ?2 AND username = ?3
+                         LIMIT 1",
+                        params![host, port as i64, username],
+                        |r| r.get(0),
+                    )
+                    .optional()?);
+
+            let target_server_id = existing_id.clone().unwrap_or_else(|| id.clone());
+            server_id_map.insert(id, target_server_id.clone());
+
+            if existing_id.is_some() && !upsert {
                 summary.servers_skipped += 1;
                 continue;
             }
@@ -1819,53 +1908,152 @@ impl Database {
                     host_fingerprint = COALESCE(excluded.host_fingerprint, server_profiles.host_fingerprint),
                     remark = excluded.remark,
                     updated_at = excluded.updated_at",
-                params![id, name, host, port as i64, username, auth_type, enc_local, key_path, fp, remark, now],
+                params![target_server_id, name, host, port as i64, username, auth_type, enc_local, key_path, fp, remark, now],
             )?;
-            if exists {
+            if existing_id.is_some() {
                 summary.servers_updated += 1;
             } else {
                 summary.servers_added += 1;
             }
         }
 
+        let mut project_id_map: HashMap<String, String> = HashMap::new();
+        let mut project_name_map: HashMap<String, String> = HashMap::new();
+        let mut unbound_counted_projects: HashSet<String> = HashSet::new();
+
         for p in bundle.projects {
-            let exists: bool = tx
+            let trimmed_name = p.name.trim().to_string();
+            let raw_path = p.repo_path.trim().to_string();
+            let has_explicit_path = !is_unbound_repo_path(&raw_path);
+            let imported_path_valid = has_explicit_path && Path::new(&raw_path).is_dir();
+
+            let matched: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT COUNT(1) FROM projects WHERE id = ?1 OR repo_path = ?2",
-                    params![p.id, p.repo_path],
-                    |r| r.get::<_, i64>(0),
-                )? > 0;
-            if exists && !upsert {
-                summary.projects_skipped += 1;
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO projects (
-                    id, name, repo_path, remote_name, package_manager, detected_package_manager,
-                    default_branch, last_branches_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    repo_path = excluded.repo_path,
-                    remote_name = excluded.remote_name,
-                    package_manager = excluded.package_manager,
-                    detected_package_manager = excluded.detected_package_manager,
-                    default_branch = excluded.default_branch,
-                    updated_at = excluded.updated_at",
-                params![
-                    p.id,
-                    p.name,
-                    p.repo_path,
-                    p.remote_name,
-                    p.package_manager,
-                    p.detected_package_manager,
-                    p.default_branch,
-                    now
-                ],
-            )?;
-            if exists {
+                    "SELECT id, repo_path FROM projects WHERE id = ?1",
+                    params![p.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .or(if has_explicit_path {
+                    tx.query_row(
+                        "SELECT id, repo_path FROM projects WHERE LOWER(repo_path) = LOWER(?1) LIMIT 1",
+                        params![raw_path],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                } else {
+                    None
+                })
+                .or(if !trimmed_name.is_empty() {
+                    tx.query_row(
+                        "SELECT id, repo_path FROM projects WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                        params![trimmed_name],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                } else {
+                    None
+                });
+
+            if let Some((existing_id, existing_repo_path)) = matched {
+                project_id_map.insert(p.id.clone(), existing_id.clone());
+                if !trimmed_name.is_empty() {
+                    project_name_map.insert(trimmed_name.to_lowercase(), existing_id.clone());
+                }
+
+                if !upsert {
+                    summary.projects_skipped += 1;
+                    if is_unbound_repo_path(&existing_repo_path)
+                        && unbound_counted_projects.insert(existing_id)
+                    {
+                        summary.projects_unbound += 1;
+                    }
+                    continue;
+                }
+
+                // Preserve existing local repo_path; only bind when currently unbound and imported path exists locally
+                let mut next_repo_path = existing_repo_path.clone();
+                if is_unbound_repo_path(&existing_repo_path) && imported_path_valid {
+                    let path_taken: bool = tx
+                        .query_row(
+                            "SELECT COUNT(1) FROM projects WHERE id != ?1 AND LOWER(repo_path) = LOWER(?2)",
+                            params![existing_id, raw_path],
+                            |r| r.get::<_, i64>(0),
+                        )? > 0;
+                    if !path_taken {
+                        next_repo_path = raw_path.clone();
+                    }
+                }
+
+                tx.execute(
+                    "UPDATE projects SET
+                        name = ?1,
+                        repo_path = ?2,
+                        remote_name = ?3,
+                        package_manager = ?4,
+                        detected_package_manager = ?5,
+                        default_branch = ?6,
+                        updated_at = ?7
+                     WHERE id = ?8",
+                    params![
+                        trimmed_name,
+                        next_repo_path,
+                        p.remote_name,
+                        p.package_manager,
+                        p.detected_package_manager,
+                        p.default_branch,
+                        now,
+                        existing_id
+                    ],
+                )?;
+
+                if is_unbound_repo_path(&next_repo_path)
+                    && unbound_counted_projects.insert(existing_id)
+                {
+                    summary.projects_unbound += 1;
+                }
                 summary.projects_updated += 1;
             } else {
+                let target_project_id = p.id.clone();
+                let mut target_repo_path = make_unbound_repo_path(&target_project_id);
+                if imported_path_valid {
+                    let path_taken: bool = tx
+                        .query_row(
+                            "SELECT COUNT(1) FROM projects WHERE LOWER(repo_path) = LOWER(?1)",
+                            params![raw_path],
+                            |r| r.get::<_, i64>(0),
+                        )? > 0;
+                    if !path_taken {
+                        target_repo_path = raw_path;
+                    }
+                }
+
+                tx.execute(
+                    "INSERT INTO projects (
+                        id, name, repo_path, remote_name, package_manager, detected_package_manager,
+                        default_branch, last_branches_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, ?8)",
+                    params![
+                        target_project_id,
+                        trimmed_name,
+                        target_repo_path,
+                        p.remote_name,
+                        p.package_manager,
+                        p.detected_package_manager,
+                        p.default_branch,
+                        now
+                    ],
+                )?;
+
+                project_id_map.insert(p.id.clone(), target_project_id.clone());
+                if !trimmed_name.is_empty() {
+                    project_name_map.insert(trimmed_name.to_lowercase(), target_project_id.clone());
+                }
+                if is_unbound_repo_path(&target_repo_path)
+                    && unbound_counted_projects.insert(target_project_id)
+                {
+                    summary.projects_unbound += 1;
+                }
                 summary.projects_added += 1;
             }
         }
@@ -1881,52 +2069,130 @@ impl Database {
                 Some(r) if !r.is_empty() => Some(validate_remote_dir(r)?.current),
                 _ => None,
             };
-            let exists: bool = tx
+
+            let mapped_project_id = project_id_map
+                .get(&e.project_id)
+                .cloned()
+                .or_else(|| {
+                    e.project_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|n| project_name_map.get(&n.to_lowercase()).cloned())
+                })
+                .unwrap_or_else(|| e.project_id.clone());
+
+            let project_exists: bool = tx
                 .query_row(
-                    "SELECT COUNT(1) FROM environments WHERE id = ?1 OR (project_id = ?2 AND script_name = ?3)",
-                    params![e.id, e.project_id, script_name],
+                    "SELECT COUNT(1) FROM projects WHERE id = ?1",
+                    params![mapped_project_id],
                     |r| r.get::<_, i64>(0),
                 )? > 0;
-            if exists && !upsert {
+            if !project_exists {
                 summary.environments_skipped += 1;
                 continue;
             }
-            tx.execute(
-                "INSERT INTO environments (
-                    id, project_id, script_name, display_name, is_prod, out_dir, default_branch,
-                    server_id, remote_dir, health_check_url, enabled, sort_order,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
-                 ON CONFLICT(project_id, script_name) DO UPDATE SET
-                    display_name = excluded.display_name,
-                    is_prod = excluded.is_prod,
-                    out_dir = excluded.out_dir,
-                    default_branch = excluded.default_branch,
-                    server_id = excluded.server_id,
-                    remote_dir = excluded.remote_dir,
-                    health_check_url = excluded.health_check_url,
-                    enabled = excluded.enabled,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at",
-                params![
-                    e.id,
-                    e.project_id,
-                    script_name,
-                    e.display_name,
-                    if e.is_prod { 1 } else { 0 },
-                    out_dir,
-                    env_default_branch,
-                    e.server_id,
-                    remote_dir,
-                    e.health_check_url,
-                    if e.enabled { 1 } else { 0 },
-                    e.sort_order,
-                    now
-                ],
-            )?;
-            if exists {
+
+            let mapped_server_id = match e.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_sid) => {
+                    let candidate = server_id_map
+                        .get(raw_sid)
+                        .cloned()
+                        .unwrap_or_else(|| raw_sid.to_string());
+                    let srv_exists: bool = tx
+                        .query_row(
+                            "SELECT COUNT(1) FROM server_profiles WHERE id = ?1",
+                            params![candidate],
+                            |r| r.get::<_, i64>(0),
+                        )? > 0;
+                    if srv_exists { Some(candidate) } else { None }
+                }
+                None => None,
+            };
+
+            let existing_env_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM environments WHERE project_id = ?1 AND script_name = ?2",
+                    params![mapped_project_id, script_name],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .or(tx
+                    .query_row(
+                        "SELECT id FROM environments WHERE id = ?1 AND project_id = ?2",
+                        params![e.id, mapped_project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?);
+
+            if let Some(existing_id) = existing_env_id {
+                if !upsert {
+                    summary.environments_skipped += 1;
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE environments SET
+                        display_name = ?1,
+                        is_prod = ?2,
+                        out_dir = ?3,
+                        default_branch = ?4,
+                        server_id = ?5,
+                        remote_dir = ?6,
+                        health_check_url = ?7,
+                        enabled = ?8,
+                        sort_order = ?9,
+                        updated_at = ?10
+                     WHERE id = ?11",
+                    params![
+                        e.display_name,
+                        if e.is_prod { 1 } else { 0 },
+                        out_dir,
+                        env_default_branch,
+                        mapped_server_id,
+                        remote_dir,
+                        e.health_check_url,
+                        if e.enabled { 1 } else { 0 },
+                        e.sort_order,
+                        now,
+                        existing_id
+                    ],
+                )?;
                 summary.environments_updated += 1;
             } else {
+                let id_taken: bool = tx
+                    .query_row(
+                        "SELECT COUNT(1) FROM environments WHERE id = ?1",
+                        params![e.id],
+                        |r| r.get::<_, i64>(0),
+                    )? > 0;
+                let insert_env_id = if id_taken {
+                    Uuid::new_v4().to_string()
+                } else {
+                    e.id.clone()
+                };
+
+                tx.execute(
+                    "INSERT INTO environments (
+                        id, project_id, script_name, display_name, is_prod, out_dir, default_branch,
+                        server_id, remote_dir, health_check_url, enabled, sort_order,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    params![
+                        insert_env_id,
+                        mapped_project_id,
+                        script_name,
+                        e.display_name,
+                        if e.is_prod { 1 } else { 0 },
+                        out_dir,
+                        env_default_branch,
+                        mapped_server_id,
+                        remote_dir,
+                        e.health_check_url,
+                        if e.enabled { 1 } else { 0 },
+                        e.sort_order,
+                        now
+                    ],
+                )?;
                 summary.environments_added += 1;
             }
         }
@@ -1991,10 +2257,11 @@ mod tests {
             .unwrap();
         assert_eq!(proj.name, "demo-web");
 
-        let masked = db1.export_config("masked", None).unwrap();
+        let masked = db1.export_config("masked", None, false).unwrap();
         assert!(!masked.contains("pass207!"));
+        assert!(!masked.contains("workspace"));
 
-        let encrypted = db1.export_config("encrypted", Some("export-key")).unwrap();
+        let encrypted = db1.export_config("encrypted", Some("export-key"), false).unwrap();
         assert!(!encrypted.contains("pass207!"));
 
         let tmp2 = TempDir::new().unwrap();
@@ -2004,12 +2271,173 @@ mod tests {
             .unwrap();
         assert_eq!(summary.servers_added, 1);
         assert_eq!(summary.projects_added, 1);
+        assert_eq!(summary.projects_unbound, 1);
         assert_eq!(summary.environments_added, 1);
 
         let imported_srv = db2.get_server_with_secret(&srv.id).unwrap();
         assert_eq!(imported_srv.secret_plaintext.as_deref(), Some("pass207!"));
         let imported_envs = db2.list_environments(&proj.id).unwrap();
         assert_eq!(imported_envs[0].default_branch.as_deref(), Some("develop"));
+    }
+
+    #[test]
+    fn export_omits_repo_path_and_cross_machine_import_preserves_local_path() {
+        let tmp1 = TempDir::new().unwrap();
+        let db1 = Database::open(&tmp1.path().join("db1.db")).unwrap();
+
+        let srv1 = db1
+            .save_server(SaveServerInput {
+                id: None,
+                name: "prod-ssh".into(),
+                host: "10.1.2.3".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: "password".into(),
+                secret: Some("secret-123".into()),
+                keep_existing_secret: None,
+                private_key_path: None,
+                host_fingerprint: None,
+                remark: None,
+            })
+            .unwrap();
+
+        db1.save_project_with_envs(SaveProjectWithEnvsInput {
+            id: None,
+            name: "portal-web".into(),
+            repo_path: r"E:\alice-pc\portal-web".into(),
+            remote_name: "origin".into(),
+            package_manager: "pnpm".into(),
+            detected_package_manager: "pnpm".into(),
+            default_branch: "master".into(),
+            branches: vec![],
+            environments: vec![EnvironmentInput {
+                id: None,
+                script_name: "build:prod".into(),
+                display_name: "生产发布".into(),
+                is_prod: true,
+                out_dir: "dist".into(),
+                default_branch: None,
+                server_id: Some(srv1.id.clone()),
+                remote_dir: Some("/data/www/portal-web".into()),
+                health_check_url: Some("https://example.com/health".into()),
+                enabled: true,
+                sort_order: 0,
+            }],
+        })
+        .unwrap();
+
+        let bundle_json = db1.export_config("encrypted", Some("team-key"), false).unwrap();
+        assert!(!bundle_json.contains("alice-pc"));
+
+        // Bob already added his own local folder with a different project/server ID
+        let tmp2 = TempDir::new().unwrap();
+        let db2 = Database::open(&tmp2.path().join("db2.db")).unwrap();
+        let bob_repo = tmp2.path().join("portal-web");
+        std::fs::create_dir_all(&bob_repo).unwrap();
+        let bob_repo_str = bob_repo.to_string_lossy().to_string();
+
+        let bob_srv = db2
+            .save_server(SaveServerInput {
+                id: None,
+                name: "Bob老名称".into(),
+                host: "10.1.2.3".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: "password".into(),
+                secret: Some("bob-pass".into()),
+                keep_existing_secret: None,
+                private_key_path: None,
+                host_fingerprint: None,
+                remark: None,
+            })
+            .unwrap();
+
+        let bob_proj = db2
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "portal-web".into(),
+                repo_path: bob_repo_str.clone(),
+                remote_name: "origin".into(),
+                package_manager: "pnpm".into(),
+                detected_package_manager: "pnpm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![],
+            })
+            .unwrap();
+
+        let summary = db2
+            .import_config(&bundle_json, Some("team-key"), "upsert")
+            .unwrap();
+        assert_eq!(summary.servers_updated, 1);
+        assert_eq!(summary.projects_updated, 1);
+        assert_eq!(summary.projects_unbound, 0);
+        assert_eq!(summary.environments_added, 1);
+
+        let merged_proj = db2.get_project(&bob_proj.id).unwrap();
+        assert_eq!(merged_proj.repo_path, bob_repo_str);
+
+        let merged_envs = db2.list_environments(&bob_proj.id).unwrap();
+        assert_eq!(merged_envs.len(), 1);
+        assert_eq!(merged_envs[0].script_name, "build:prod");
+        assert_eq!(merged_envs[0].server_id.as_deref(), Some(bob_srv.id.as_str()));
+        assert_eq!(merged_envs[0].remote_dir.as_deref(), Some("/data/www/portal-web"));
+    }
+
+    #[test]
+    fn import_unbound_projects_and_rebind_preserves_environments() {
+        let tmp1 = TempDir::new().unwrap();
+        let db1 = Database::open(&tmp1.path().join("db1.db")).unwrap();
+
+        let proj1 = db1
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "admin-web".into(),
+                repo_path: r"D:\someone\admin-web".into(),
+                remote_name: "origin".into(),
+                package_manager: "pnpm".into(),
+                detected_package_manager: "pnpm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![EnvironmentInput {
+                    id: None,
+                    script_name: "build:test".into(),
+                    display_name: "测试环境".into(),
+                    is_prod: false,
+                    out_dir: "dist".into(),
+                    default_branch: Some("develop".into()),
+                    server_id: None,
+                    remote_dir: Some("/data/www/admin".into()),
+                    health_check_url: None,
+                    enabled: true,
+                    sort_order: 0,
+                }],
+            })
+            .unwrap();
+
+        let exported = db1.export_config("masked", None, false).unwrap();
+
+        let tmp2 = TempDir::new().unwrap();
+        let db2 = Database::open(&tmp2.path().join("db2.db")).unwrap();
+        let summary = db2.import_config(&exported, None, "upsert").unwrap();
+        assert_eq!(summary.projects_added, 1);
+        assert_eq!(summary.projects_unbound, 1);
+        assert_eq!(summary.environments_added, 1);
+
+        let imported = db2.get_project(&proj1.id).unwrap();
+        assert!(is_unbound_repo_path(&imported.repo_path));
+
+        let local_repo = tmp2.path().join("admin-web");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        let local_str = local_repo.to_string_lossy().to_string();
+        let rebound = db2
+            .rebind_project_repo_path(&imported.id, &local_str, &[])
+            .unwrap();
+        assert_eq!(rebound.repo_path, local_str);
+
+        let envs = db2.list_environments(&rebound.id).unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].remote_dir.as_deref(), Some("/data/www/admin"));
     }
 
     #[test]

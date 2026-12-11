@@ -475,11 +475,59 @@ fn launch_windows_update(
     #[cfg(windows)]
     {
         if is_setup_exe {
-            let mut cmd = Command::new(downloaded_exe);
             if install_mode == "nsis" {
-                cmd.arg("/P");
+                // NSIS `/P` passive mode skips MUI_PAGE_FINISH (`RunMainBinary`),
+                // so a detached helper waits for exit, runs silent/passive `/P /UPDATE`,
+                // removes the installer cache, and relaunches the updated binary.
+                let updates_dir = downloaded_exe
+                    .parent()
+                    .ok_or_else(|| AppError::Deploy("无法定位更新缓存目录".into()))?;
+                let script_path = updates_dir.join("apply-nsis-update.ps1");
+                let pid = std::process::id();
+                let target_escaped = current_exe.to_string_lossy().replace('\'', "''");
+                let setup_escaped = downloaded_exe.to_string_lossy().replace('\'', "''");
+                let script_content = format!(
+                    r#"$ErrorActionPreference = 'SilentlyContinue'
+$targetPid = {pid}
+$targetPath = '{target_escaped}'
+$setupPath = '{setup_escaped}'
+
+for ($i = 0; $i -lt 80; $i++) {{
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+
+Start-Sleep -Milliseconds 300
+$proc = Start-Process -FilePath $setupPath -ArgumentList '/P', '/UPDATE' -PassThru -Wait
+Start-Sleep -Milliseconds 500
+Remove-Item -Path $setupPath -Force -ErrorAction SilentlyContinue
+
+if ($proc -and $proc.ExitCode -eq 0 -and (Test-Path $targetPath)) {{
+    Start-Process -FilePath $targetPath
+}} elseif (Test-Path $targetPath) {{
+    Start-Process -FilePath $targetPath
+}}
+"#
+                );
+                std::fs::write(&script_path, script_content)?;
+
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        &script_path.to_string_lossy(),
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                    .spawn()
+                    .map_err(|e| AppError::Deploy(format!("启动安装包自动更新脚本失败: {e}")))?;
+                return Ok(());
             }
-            cmd.creation_flags(DETACHED_PROCESS)
+
+            Command::new(downloaded_exe)
+                .creation_flags(DETACHED_PROCESS)
                 .spawn()
                 .map_err(|e| AppError::Deploy(format!("启动安装包失败: {e}")))?;
             return Ok(());

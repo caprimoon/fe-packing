@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { GitBranch, Layers, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { FolderOpen, GitBranch, Layers, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import type { EnvironmentRecord, ProjectRecord, ServerProfile } from '@/types/ipc'
-import { formatTime } from '@/lib/utils'
+import { formatTime, isUnboundRepoPath } from '@/lib/utils'
 
 const props = defineProps<{
   project: ProjectRecord | null
@@ -18,10 +18,18 @@ const emit = defineEmits<{
   (e: 'select-env', envId: string): void
   (e: 'edit-env', env: EnvironmentRecord): void
   (e: 'rescan-project', project: ProjectRecord): void
+  (e: 'rebind-project', project: ProjectRecord): void
   (e: 'delete-project', project: ProjectRecord): void
 }>()
 
 const confirmDeleteOpen = ref(false)
+const projectUnbound = computed(() =>
+  props.project ? isUnboundRepoPath(props.project.repo_path) : false,
+)
+
+function effectiveBranch(env: EnvironmentRecord): string {
+  return env.default_branch?.trim() || props.project?.default_branch?.trim() || ''
+}
 
 function serverName(serverId: string | null): string {
   if (!serverId) return '未绑定服务器'
@@ -38,6 +46,18 @@ function serverName(serverId: string | null): string {
       </div>
       <div v-if="project" class="flex items-center gap-1">
         <Button
+          v-if="projectUnbound"
+          variant="outline"
+          size="sm"
+          class="h-6 px-1.5 text-[11px] border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+          title="选择本机对应的前端项目文件夹完成绑定"
+          @click="emit('rebind-project', project)"
+        >
+          <FolderOpen class="h-3 w-3" />
+          <span>绑定目录</span>
+        </Button>
+        <Button
+          v-else
           variant="ghost"
           size="sm"
           class="h-6 px-1.5 text-[11px]"
@@ -102,12 +122,24 @@ function serverName(serverId: string | null): string {
             <div class="mt-1 flex flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">
               <span>{{ env.script_name }}</span>
               <span
-                v-if="env.default_branch"
-                class="inline-flex items-center gap-0.5 rounded bg-muted px-1 py-0.5 text-[10px] text-foreground"
-                :title="`默认分支: ${env.default_branch}`"
+                v-if="effectiveBranch(env)"
+                class="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px]"
+                :class="
+                  env.default_branch
+                    ? 'bg-muted text-foreground'
+                    : 'bg-muted/70 text-muted-foreground'
+                "
+                :title="
+                  env.default_branch
+                    ? `环境默认分支: ${env.default_branch}`
+                    : `继承项目默认分支: ${effectiveBranch(env)}`
+                "
               >
-                <GitBranch class="h-2.5 w-2.5 text-primary" />
-                {{ env.default_branch }}
+                <GitBranch
+                  class="h-2.5 w-2.5"
+                  :class="env.default_branch ? 'text-primary' : 'text-muted-foreground'"
+                />
+                {{ effectiveBranch(env) }}
               </span>
             </div>
           </div>
@@ -152,7 +184,9 @@ function serverName(serverId: string | null): string {
     >
       <div v-if="project" class="text-xs space-y-1.5">
         <div>项目名称：<strong>{{ project.name }}</strong></div>
-        <div class="font-mono text-[11px] text-muted-foreground break-all">{{ project.repo_path }}</div>
+        <div class="font-mono text-[11px] text-muted-foreground break-all">
+          {{ isUnboundRepoPath(project.repo_path) ? '未绑定本地源码目录' : project.repo_path }}
+        </div>
       </div>
       <template #footer>
         <Button variant="outline" @click="confirmDeleteOpen = false">取消</Button>

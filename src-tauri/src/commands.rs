@@ -1,5 +1,5 @@
 use crate::builder::{run_build_task, BuildPaths, FileAndCallbackLogSink, LogSink};
-use crate::db::Database;
+use crate::db::{is_unbound_repo_path, Database};
 use crate::deployer::{
     diff_artifact_with_remote, inspect_remote_environment, run_deploy_task, run_rollback_task,
     scan_server_nginx_roots, test_ssh_connection, unpack_tar_gz_to_dir,
@@ -8,13 +8,13 @@ use crate::error::{AppError, AppResult};
 use crate::git_ops::{list_branches, pull_branch, refresh_branches, sync_branch};
 use crate::locks::TaskLocks;
 use crate::models::{
-    AppPathsInfo, AppSettings, AppVersionInfo, ArtifactManifest, ArtifactRecord, BranchInfo,
-    BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord, ImportSummary,
-    NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteDiffResult, RemoteInspectResult,
-    SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput, ServerProfile,
-    StorageCleanupResult, StorageStats, TaskLogEvent, TaskRecord, UpdateCheckResult,
-    UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret, WecomNotifyResult,
-    WecomTestResult,
+    AppPathsInfo, AppSettings, AppVersionInfo, ArtifactManifest, ArtifactRecord, AutoBindResult,
+    BranchInfo, BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord,
+    ImportSummary, NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteDiffResult,
+    RemoteInspectResult, SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput,
+    ServerProfile, StorageCleanupResult, StorageStats, TaskLogEvent, TaskRecord,
+    UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
+    WecomNotifyResult, WecomTestResult,
 };
 use crate::notify::{
     capture_wecom_aibot_chat_id, format_deploy_markdown, format_rollback_markdown,
@@ -112,8 +112,146 @@ pub fn update_project_settings(
 
 #[tauri::command]
 pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    if state.locks.is_project_busy(&project_id) {
+        return Err(AppError::Validation(
+            "该项目当前有任务正在执行，请等待任务完成后再移除".into(),
+        ));
+    }
     cleanup_project_disk_data(&state.db, &state.worktrees_dir, &project_id);
     state.db.delete_project(&project_id)
+}
+
+#[tauri::command]
+pub fn delete_projects_batch(
+    state: State<'_, AppState>,
+    project_ids: Vec<String>,
+) -> AppResult<usize> {
+    let mut unique_ids = Vec::new();
+    for raw in project_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !unique_ids.iter().any(|x| x == trimmed) {
+            unique_ids.push(trimmed.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(0);
+    }
+
+    for pid in &unique_ids {
+        if state.locks.is_project_busy(pid) {
+            return Err(AppError::Validation(
+                "所选项目中存在正在执行任务的项目，请等待任务完成后再批量删除".into(),
+            ));
+        }
+    }
+
+    let mut deleted = 0usize;
+    for pid in unique_ids {
+        cleanup_project_disk_data(&state.db, &state.worktrees_dir, &pid);
+        match state.db.delete_project(&pid) {
+            Ok(()) => deleted += 1,
+            Err(AppError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn rebind_project_repo_path(
+    state: State<'_, AppState>,
+    project_id: String,
+    repo_path: String,
+) -> AppResult<ProjectRecord> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let trimmed = repo_path.trim().to_string();
+        let path = PathBuf::from(&trimmed);
+        if !path.exists() || !path.is_dir() {
+            return Err(AppError::Validation(format!(
+                "所选目录不存在或不是文件夹: {trimmed}"
+            )));
+        }
+        if !path.join("package.json").exists() && !path.join(".git").exists() {
+            return Err(AppError::Validation(
+                "所选文件夹中未检测到 package.json 或 .git 仓库，请确认选择了正确的项目根目录"
+                    .into(),
+            ));
+        }
+        let proj = db.get_project(&project_id)?;
+        let branches = list_branches(&path, &proj.remote_name);
+        db.rebind_project_repo_path(&project_id, &trimmed, &branches)
+    })
+    .await
+    .map_err(|e| AppError::Validation(format!("绑定项目目录线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn auto_bind_unbound_projects(
+    state: State<'_, AppState>,
+    parent_dir: String,
+) -> AppResult<AutoBindResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let parent = PathBuf::from(parent_dir.trim());
+        if !parent.exists() || !parent.is_dir() {
+            return Err(AppError::Validation("所选父目录不存在或不是文件夹".into()));
+        }
+
+        let mut dir_candidates: std::collections::HashMap<String, PathBuf> =
+            std::collections::HashMap::new();
+        if let Some(parent_name) = parent.file_name().map(|s| s.to_string_lossy().to_lowercase()) {
+            if parent.join("package.json").exists() || parent.join(".git").exists() {
+                dir_candidates.insert(parent_name, parent.clone());
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && (path.join("package.json").exists() || path.join(".git").exists()) {
+                    if let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_lowercase()) {
+                        dir_candidates.entry(name).or_insert(path);
+                    }
+                }
+            }
+        }
+
+        let all_projects = db.list_projects()?;
+        let bound_paths: std::collections::HashSet<String> = all_projects
+            .iter()
+            .filter(|p| !is_unbound_repo_path(&p.repo_path))
+            .map(|p| p.repo_path.to_lowercase())
+            .collect();
+
+        let mut bound_projects = Vec::new();
+        let mut remaining_unbound = 0usize;
+
+        for p in all_projects {
+            if !is_unbound_repo_path(&p.repo_path) {
+                continue;
+            }
+            let key = p.name.trim().to_lowercase();
+            if let Some(candidate) = dir_candidates.get(&key) {
+                let candidate_str = candidate.to_string_lossy().to_string();
+                if !bound_paths.contains(&candidate_str.to_lowercase()) {
+                    let branches = list_branches(candidate, &p.remote_name);
+                    if db.rebind_project_repo_path(&p.id, &candidate_str, &branches).is_ok() {
+                        bound_projects.push(p.name);
+                        continue;
+                    }
+                }
+            }
+            remaining_unbound += 1;
+        }
+
+        Ok(AutoBindResult {
+            bound_count: bound_projects.len(),
+            remaining_unbound,
+            bound_projects,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Validation(format!("批量绑定项目目录异常: {e}")))?
 }
 
 #[tauri::command]
@@ -133,6 +271,11 @@ pub async fn refresh_project_branches(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         let project = db.get_project(&project_id)?;
+        if is_unbound_repo_path(&project.repo_path) {
+            return Err(AppError::Validation(
+                "该项目尚未绑定本机源码目录，请先点击「绑定本地目录」选择对应的前端仓库".into(),
+            ));
+        }
         let res = refresh_branches(
             &project.id,
             &PathBuf::from(&project.repo_path),
@@ -158,6 +301,9 @@ pub async fn read_project_branches(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         let project = db.get_project(&project_id)?;
+        if is_unbound_repo_path(&project.repo_path) {
+            return Ok(Vec::new());
+        }
         let branches = list_branches(&PathBuf::from(&project.repo_path), &project.remote_name);
         db.update_project_branches(&project.id, &branches, None)?;
         Ok(branches)
@@ -175,6 +321,11 @@ pub async fn pull_project_branch(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         let project = db.get_project(&project_id)?;
+        if is_unbound_repo_path(&project.repo_path) {
+            return Err(AppError::Validation(
+                "该项目尚未绑定本机源码目录，请先绑定后再拉取或构建".into(),
+            ));
+        }
         let res = pull_branch(
             &project.id,
             &PathBuf::from(&project.repo_path),
@@ -197,6 +348,11 @@ pub async fn sync_project_branch(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         let project = db.get_project(&project_id)?;
+        if is_unbound_repo_path(&project.repo_path) {
+            return Err(AppError::Validation(
+                "该项目尚未绑定本机源码目录，请先绑定后再同步分支".into(),
+            ));
+        }
         let res = sync_branch(
             &project.id,
             &PathBuf::from(&project.repo_path),
@@ -299,9 +455,11 @@ pub async fn export_config_json(
     state: State<'_, AppState>,
     mode: String,
     passphrase: Option<String>,
+    include_repo_paths: Option<bool>,
 ) -> AppResult<String> {
     let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || db.export_config(&mode, passphrase.as_deref()))
+    let include_paths = include_repo_paths.unwrap_or(false);
+    tokio::task::spawn_blocking(move || db.export_config(&mode, passphrase.as_deref(), include_paths))
         .await
         .map_err(|e| AppError::Crypto(format!("导出配置线程异常: {e}")))?
 }
@@ -599,6 +757,13 @@ pub async fn start_build(
     branch_name: String,
     commit_sha: String,
 ) -> AppResult<(TaskRecord, ArtifactRecord)> {
+    let project = state.db.get_project(&project_id)?;
+    if is_unbound_repo_path(&project.repo_path) {
+        return Err(AppError::Validation(
+            "该项目尚未绑定本机源码目录，请先点击「绑定本地目录」选择对应的前端仓库".into(),
+        ));
+    }
+
     let db = Arc::clone(&state.db);
     let locks = state.locks.clone();
     let paths = BuildPaths {
@@ -889,6 +1054,11 @@ pub fn open_artifact_output_folder(
         unpacked_dir
     } else {
         let project = state.db.get_project(&project_id)?;
+        if is_unbound_repo_path(&project.repo_path) {
+            return Err(AppError::Validation(
+                "该项目尚未绑定本机源码目录，请先点击「绑定本地目录」选择对应的前端仓库".into(),
+            ));
+        }
         let repo_root = PathBuf::from(&project.repo_path);
         let repo_out = repo_root.join(&env.out_dir);
         if repo_out.exists() && repo_out.is_dir() {

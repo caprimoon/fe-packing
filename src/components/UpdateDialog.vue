@@ -346,7 +346,7 @@ async function handleInstallRelease(rel: GitHubReleaseEntry) {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label class="flex items-center gap-2 cursor-pointer select-none">
             <Checkbox v-model="autoCheckUpdates" />
-            <span>每次启动应用时静默检查新版本</span>
+            <span>启动时及运行期间自动检查新版本（有更新时顶部提醒）</span>
           </label>
 
           <div class="flex items-center gap-2">

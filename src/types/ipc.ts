@@ -298,9 +298,16 @@ export interface ImportSummary {
   projects_added: number
   projects_updated: number
   projects_skipped: number
+  projects_unbound?: number
   environments_added: number
   environments_updated: number
   environments_skipped: number
+}
+
+export interface AutoBindResult {
+  bound_count: number
+  remaining_unbound: number
+  bound_projects: string[]
 }
 
 export interface NginxRootCandidate {

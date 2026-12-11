@@ -30,3 +30,9 @@ export function formatDuration(ms?: number | null): string {
   const rem = Math.round(s % 60)
   return `${m}m ${rem}s`
 }
+
+export function isUnboundRepoPath(repoPath?: string | null): boolean {
+  if (!repoPath) return true
+  const trimmed = repoPath.trim()
+  return trimmed.length === 0 || trimmed.startsWith('__unbound__:')
+}

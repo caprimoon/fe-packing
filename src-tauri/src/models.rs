@@ -368,6 +368,8 @@ pub struct ExportServerEntry {
 pub struct ExportEnvironmentEntry {
     pub id: String,
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub script_name: String,
     pub display_name: String,
     pub is_prod: bool,
@@ -385,6 +387,7 @@ pub struct ExportEnvironmentEntry {
 pub struct ExportProjectEntry {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo_path: String,
     pub remote_name: String,
     pub package_manager: String,
@@ -410,9 +413,18 @@ pub struct ImportSummary {
     pub projects_added: usize,
     pub projects_updated: usize,
     pub projects_skipped: usize,
+    #[serde(default)]
+    pub projects_unbound: usize,
     pub environments_added: usize,
     pub environments_updated: usize,
     pub environments_skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoBindResult {
+    pub bound_count: usize,
+    pub remaining_unbound: usize,
+    pub bound_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
