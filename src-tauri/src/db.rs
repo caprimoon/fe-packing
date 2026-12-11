@@ -389,6 +389,12 @@ impl Database {
             Self::get_setting_raw(&conn, "auto_check_updates")?.as_deref(),
             Some("false") | Some("0")
         );
+        let artifact_retention_count = Self::get_setting_raw(&conn, "artifact_retention_count")?
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(3);
+        let task_log_retention_count = Self::get_setting_raw(&conn, "task_log_retention_count")?
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(50);
         let wecom_has_secret = cfg
             .secret
             .as_deref()
@@ -421,6 +427,8 @@ impl Database {
             github_repo,
             github_proxy_url,
             auto_check_updates,
+            artifact_retention_count,
+            task_log_retention_count,
         })
     }
 
@@ -597,8 +605,35 @@ impl Database {
                     if auto_chk { "true" } else { "false" },
                 )?;
             }
+            if let Some(art_keep) = input.artifact_retention_count {
+                Self::set_setting_raw(&conn, "artifact_retention_count", &art_keep.to_string())?;
+            }
+            if let Some(log_keep) = input.task_log_retention_count {
+                Self::set_setting_raw(&conn, "task_log_retention_count", &log_keep.to_string())?;
+            }
         }
 
+        self.get_app_settings()
+    }
+
+    pub fn save_storage_settings(
+        &self,
+        artifact_retention_count: u32,
+        task_log_retention_count: u32,
+    ) -> AppResult<AppSettings> {
+        {
+            let conn = self.conn.lock().unwrap();
+            Self::set_setting_raw(
+                &conn,
+                "artifact_retention_count",
+                &artifact_retention_count.to_string(),
+            )?;
+            Self::set_setting_raw(
+                &conn,
+                "task_log_retention_count",
+                &task_log_retention_count.to_string(),
+            )?;
+        }
         self.get_app_settings()
     }
 
@@ -1385,6 +1420,101 @@ impl Database {
         .ok_or_else(|| AppError::NotFound(format!("未找到构建产物 `{artifact_id}`")))
     }
 
+    pub fn list_all_artifacts_for_env(&self, environment_id: &str) -> AppResult<Vec<ArtifactRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, environment_id, branch, commit_sha, commit_short_sha,
+                    commit_message, commit_author, script_name, package_manager,
+                    archive_path, manifest_path, archive_sha256, file_count, total_bytes, built_at
+             FROM artifacts WHERE environment_id = ?1
+             ORDER BY built_at DESC",
+        )?;
+        let rows = stmt.query_map(params![environment_id], |row| {
+            Ok(ArtifactRecord {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                environment_id: row.get(2)?,
+                branch: row.get(3)?,
+                commit_sha: row.get(4)?,
+                commit_short_sha: row.get(5)?,
+                commit_message: row.get(6)?,
+                commit_author: row.get(7)?,
+                script_name: row.get(8)?,
+                package_manager: row.get(9)?,
+                archive_path: row.get(10)?,
+                manifest_path: row.get(11)?,
+                archive_sha256: row.get(12)?,
+                file_count: row.get(13)?,
+                total_bytes: row.get(14)?,
+                built_at: row.get(15)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_artifact(&self, artifact_id: &str) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM artifacts WHERE id = ?1", params![artifact_id])?;
+        Ok(())
+    }
+
+    pub fn list_all_tasks_desc(&self) -> AppResult<Vec<TaskRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, environment_id, task_type, status, branch, commit_sha,
+                    artifact_id, operator, command_summary, exit_code, log_path,
+                    remote_version_before, remote_version_after, error_message,
+                    started_at, finished_at, duration_ms
+             FROM tasks ORDER BY started_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TaskRecord {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                environment_id: row.get(2)?,
+                task_type: row.get(3)?,
+                status: row.get(4)?,
+                branch: row.get(5)?,
+                commit_sha: row.get(6)?,
+                artifact_id: row.get(7)?,
+                operator: row.get(8)?,
+                command_summary: row.get(9)?,
+                exit_code: row.get(10)?,
+                log_path: row.get(11)?,
+                remote_version_before: row.get(12)?,
+                remote_version_after: row.get(13)?,
+                error_message: row.get(14)?,
+                started_at: row.get(15)?,
+                finished_at: row.get(16)?,
+                duration_ms: row.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_task(&self, task_id: &str) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
+        Ok(())
+    }
+
+    pub fn list_project_artifacts_and_tasks(
+        &self,
+        project_id: &str,
+    ) -> AppResult<(Vec<ArtifactRecord>, Vec<TaskRecord>)> {
+        let arts = self.list_artifacts(project_id, None)?;
+        let tasks = self.list_tasks(Some(project_id), None)?;
+        Ok((arts, tasks))
+    }
+
     pub fn insert_task(&self, task: &TaskRecord) -> AppResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -2016,6 +2146,8 @@ mod tests {
                 github_repo: None,
                 github_proxy_url: None,
                 auto_check_updates: None,
+                artifact_retention_count: None,
+                task_log_retention_count: None,
             })
             .unwrap();
         assert!(!saved.system_notifications_enabled);
@@ -2046,6 +2178,8 @@ mod tests {
                 github_repo: Some("caprimoon/fe-packing".into()),
                 github_proxy_url: Some("https://gh-proxy.com/".into()),
                 auto_check_updates: Some(false),
+                artifact_retention_count: Some(3),
+                task_log_retention_count: Some(40),
             })
             .unwrap();
         assert!(updated.system_notifications_enabled);

@@ -336,6 +336,8 @@ export interface AppSettings {
   github_repo: string
   github_proxy_url: string
   auto_check_updates: boolean
+  artifact_retention_count: number
+  task_log_retention_count: number
 }
 
 export interface SaveAppSettingsInput {
@@ -355,6 +357,8 @@ export interface SaveAppSettingsInput {
   github_repo?: string | null
   github_proxy_url?: string | null
   auto_check_updates?: boolean | null
+  artifact_retention_count?: number | null
+  task_log_retention_count?: number | null
 }
 
 export interface AppVersionInfo {
@@ -421,4 +425,26 @@ export interface WecomNotifyResult {
   sent: boolean
   skipped: boolean
   message: string
+}
+
+export interface StorageStats {
+  data_dir: string
+  artifacts_bytes: number
+  artifacts_count: number
+  worktrees_bytes: number
+  worktrees_count: number
+  logs_bytes: number
+  logs_count: number
+  updates_bytes: number
+  updates_count: number
+  artifact_retention_count: number
+  task_log_retention_count: number
+}
+
+export interface StorageCleanupResult {
+  artifacts_removed: number
+  logs_removed: number
+  updates_removed: number
+  worktrees_removed: number
+  freed_bytes: number
 }

@@ -126,6 +126,8 @@ function buildInput(): SaveAppSettingsInput {
     github_repo: props.settings?.github_repo ?? null,
     github_proxy_url: props.settings?.github_proxy_url ?? null,
     auto_check_updates: props.settings?.auto_check_updates ?? null,
+    artifact_retention_count: props.settings?.artifact_retention_count ?? null,
+    task_log_retention_count: props.settings?.task_log_retention_count ?? null,
   }
 }
 

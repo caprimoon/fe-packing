@@ -445,6 +445,18 @@ pub struct AppSettings {
     pub github_proxy_url: String,
     #[serde(default)]
     pub auto_check_updates: bool,
+    #[serde(default = "default_artifact_retention_count")]
+    pub artifact_retention_count: u32,
+    #[serde(default = "default_task_log_retention_count")]
+    pub task_log_retention_count: u32,
+}
+
+fn default_artifact_retention_count() -> u32 {
+    3
+}
+
+fn default_task_log_retention_count() -> u32 {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,6 +480,10 @@ pub struct SaveAppSettingsInput {
     pub github_proxy_url: Option<String>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub artifact_retention_count: Option<u32>,
+    #[serde(default)]
+    pub task_log_retention_count: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -556,4 +572,28 @@ pub struct UpdateProgressEvent {
     pub total_bytes: Option<u64>,
     pub percent: f64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageStats {
+    pub data_dir: String,
+    pub artifacts_bytes: u64,
+    pub artifacts_count: usize,
+    pub worktrees_bytes: u64,
+    pub worktrees_count: usize,
+    pub logs_bytes: u64,
+    pub logs_count: usize,
+    pub updates_bytes: u64,
+    pub updates_count: usize,
+    pub artifact_retention_count: u32,
+    pub task_log_retention_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageCleanupResult {
+    pub artifacts_removed: usize,
+    pub logs_removed: usize,
+    pub updates_removed: usize,
+    pub worktrees_removed: usize,
+    pub freed_bytes: u64,
 }

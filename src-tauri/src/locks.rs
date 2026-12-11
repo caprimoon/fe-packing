@@ -38,4 +38,12 @@ impl TaskLocks {
             active: Arc::clone(&self.active),
         })
     }
+
+    pub fn is_project_busy(&self, project_id: &str) -> bool {
+        let prefix = format!("{project_id}:");
+        self.active
+            .lock()
+            .map(|set| set.iter().any(|k| k.starts_with(&prefix)))
+            .unwrap_or(true)
+    }
 }

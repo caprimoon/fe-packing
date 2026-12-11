@@ -1,0 +1,298 @@
+<script setup lang="ts">
+import { ref, watch } from 'vue'
+import {
+  Archive,
+  CheckCircle2,
+  FileText,
+  FolderGit2,
+  HardDrive,
+  Loader2,
+  Package,
+  RefreshCw,
+  Trash2,
+} from 'lucide-vue-next'
+import Dialog from '@/components/ui/Dialog.vue'
+import Button from '@/components/ui/Button.vue'
+import Input from '@/components/ui/Input.vue'
+import { api } from '@/lib/api'
+import { formatBytes } from '@/lib/utils'
+import type { AppSettings, StorageStats } from '@/types/ipc'
+
+const open = defineModel<boolean>('open', { required: true })
+
+const emit = defineEmits<{
+  (e: 'cleaned'): void
+  (e: 'settings-saved', settings: AppSettings): void
+}>()
+
+const stats = ref<StorageStats | null>(null)
+const loading = ref(false)
+const busy = ref(false)
+const errorMsg = ref<string | null>(null)
+const successMsg = ref<string | null>(null)
+
+const artifactRetention = ref<number>(3)
+const taskLogRetention = ref<number>(50)
+
+watch(open, async (val) => {
+  if (!val) return
+  errorMsg.value = null
+  successMsg.value = null
+  await refreshStats()
+})
+
+async function refreshStats() {
+  loading.value = true
+  errorMsg.value = null
+  try {
+    const res = await api.getStorageStats()
+    stats.value = res
+    artifactRetention.value = res.artifact_retention_count
+    taskLogRetention.value = res.task_log_retention_count
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function handleSaveAndCleanup() {
+  busy.value = true
+  errorMsg.value = null
+  successMsg.value = null
+  try {
+    const artKeep = Math.max(0, Math.floor(Number(artifactRetention.value) || 0))
+    const logKeep = Math.max(0, Math.floor(Number(taskLogRetention.value) || 0))
+    const saved = await api.saveStorageSettings(artKeep, logKeep)
+    emit('settings-saved', saved)
+
+    const cleaned = await api.runStorageCleanup({
+      cleanArtifacts: artKeep > 0,
+      cleanLogs: logKeep > 0,
+      cleanUpdates: true,
+    })
+    await refreshStats()
+    emit('cleaned')
+    successMsg.value = `已保存策略并完成清理：归档产物 ${cleaned.artifacts_removed} 份、日志 ${cleaned.logs_removed} 条、更新缓存 ${cleaned.updates_removed} 项（共释放 ${formatBytes(cleaned.freed_bytes)}）`
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleClearAllLogs() {
+  busy.value = true
+  errorMsg.value = null
+  successMsg.value = null
+  try {
+    const cleaned = await api.runStorageCleanup({ clearAllLogs: true })
+    await refreshStats()
+    emit('cleaned')
+    successMsg.value = `已清空 ${cleaned.logs_removed} 条已完成任务日志，释放 ${formatBytes(cleaned.freed_bytes)}`
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleCleanWorktrees() {
+  busy.value = true
+  errorMsg.value = null
+  successMsg.value = null
+  try {
+    const cleaned = await api.runStorageCleanup({ cleanWorktrees: true })
+    await refreshStats()
+    emit('cleaned')
+    successMsg.value = `已清理 ${cleaned.worktrees_removed} 个空闲 Worktree 缓存，释放 ${formatBytes(cleaned.freed_bytes)}（下次构建会自动重新拉取安装依赖）`
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <Dialog
+    v-model:open="open"
+    title="存储空间与清理策略"
+    description="控制构建产物与任务日志的自动保留上限，在线更新缓存会在启动及自更新后自动清理"
+    max-width-class="max-w-xl"
+  >
+    <div class="space-y-4 text-xs">
+      <!-- Live Storage Stats Grid -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-foreground">当前本地空间占用</span>
+          <Button variant="ghost" size="sm" :disabled="loading || busy" @click="refreshStats">
+            <RefreshCw class="h-3 w-3" :class="loading ? 'animate-spin' : ''" />
+            <span>刷新统计</span>
+          </Button>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div class="rounded-lg border border-border bg-muted/30 p-2.5 space-y-1">
+            <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <Archive class="h-3.5 w-3.5 text-primary" />
+              <span>归档产物</span>
+            </div>
+            <div class="font-mono text-sm font-semibold text-foreground">
+              {{ stats ? formatBytes(stats.artifacts_bytes) : '-' }}
+            </div>
+            <div class="text-[10px] text-muted-foreground">
+              {{ stats?.artifacts_count ?? 0 }} 份归档
+            </div>
+          </div>
+
+          <div class="rounded-lg border border-border bg-muted/30 p-2.5 space-y-1">
+            <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <FolderGit2 class="h-3.5 w-3.5 text-amber-600" />
+              <span>Worktree</span>
+            </div>
+            <div class="font-mono text-sm font-semibold text-foreground">
+              {{ stats ? formatBytes(stats.worktrees_bytes) : '-' }}
+            </div>
+            <div class="text-[10px] text-muted-foreground">
+              {{ stats?.worktrees_count ?? 0 }} 个项目缓存
+            </div>
+          </div>
+
+          <div class="rounded-lg border border-border bg-muted/30 p-2.5 space-y-1">
+            <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <FileText class="h-3.5 w-3.5 text-emerald-600" />
+              <span>任务日志</span>
+            </div>
+            <div class="font-mono text-sm font-semibold text-foreground">
+              {{ stats ? formatBytes(stats.logs_bytes) : '-' }}
+            </div>
+            <div class="text-[10px] text-muted-foreground">
+              {{ stats?.logs_count ?? 0 }} 条记录
+            </div>
+          </div>
+
+          <div class="rounded-lg border border-border bg-muted/30 p-2.5 space-y-1">
+            <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <Package class="h-3.5 w-3.5 text-blue-600" />
+              <span>更新缓存</span>
+            </div>
+            <div class="font-mono text-sm font-semibold text-foreground">
+              {{ stats ? formatBytes(stats.updates_bytes) : '-' }}
+            </div>
+            <div class="text-[10px] text-muted-foreground">
+              {{ stats?.updates_count ?? 0 }} 个文件
+            </div>
+          </div>
+        </div>
+
+        <div v-if="stats" class="truncate font-mono text-[10px] text-muted-foreground" :title="stats.data_dir">
+          数据根目录：{{ stats.data_dir }}
+        </div>
+      </div>
+
+      <!-- Retention Policies -->
+      <div class="rounded-lg border border-border bg-card p-3.5 space-y-3">
+        <div class="font-semibold text-foreground">自动保留上限配置（0 表示不自动限制）</div>
+
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <label class="block font-medium text-foreground">每环境保留构建产物份数</label>
+            <Input v-model.number="artifactRetention" type="number" min="0" max="100" class="font-mono" />
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="n in [3, 5, 10, 0]"
+                :key="`art-${n}`"
+                type="button"
+                class="rounded border px-1.5 py-0.5 text-[10px] cursor-pointer"
+                :class="
+                  artifactRetention === n
+                    ? 'border-primary bg-primary/10 text-primary font-medium'
+                    : 'border-border text-muted-foreground hover:bg-muted'
+                "
+                @click="artifactRetention = n"
+              >
+                {{ n === 0 ? '不限制' : `${n} 份` }}
+              </button>
+            </div>
+            <p class="text-[10px] text-muted-foreground">
+              自动保护各环境当前正在线上运行的归档版本，不会被误删。
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block font-medium text-foreground">全局保留最近任务日志条数</label>
+            <Input v-model.number="taskLogRetention" type="number" min="0" max="500" class="font-mono" />
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="n in [20, 50, 100, 0]"
+                :key="`log-${n}`"
+                type="button"
+                class="rounded border px-1.5 py-0.5 text-[10px] cursor-pointer"
+                :class="
+                  taskLogRetention === n
+                    ? 'border-primary bg-primary/10 text-primary font-medium'
+                    : 'border-border text-muted-foreground hover:bg-muted'
+                "
+                @click="taskLogRetention = n"
+              >
+                {{ n === 0 ? '不限制' : `${n} 条` }}
+              </button>
+            </div>
+            <p class="text-[10px] text-muted-foreground">
+              每次构建、部署、回滚后自动清理超出上限的历史日志及磁盘 `.log` 文件。
+            </p>
+          </div>
+        </div>
+
+        <p class="rounded bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+          提示：在线更新下载的安装包缓存会在便携版自替换完成后、以及软件每次启动时自动清除。
+        </p>
+      </div>
+
+      <!-- Feedback Banners -->
+      <div
+        v-if="successMsg"
+        class="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
+      >
+        <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+        <span>{{ successMsg }}</span>
+      </div>
+      <div
+        v-if="errorMsg"
+        class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+      >
+        {{ errorMsg }}
+      </div>
+    </div>
+
+    <template #footer>
+      <div class="flex w-full flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <Button variant="outline" size="sm" :disabled="busy" @click="handleClearAllLogs">
+            <Trash2 class="h-3.5 w-3.5" />
+            <span>清空已完成日志</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="busy"
+            title="清理空闲项目的 git worktree 与 node_modules 缓存（下次构建会自动重新拉取安装）"
+            @click="handleCleanWorktrees"
+          >
+            <HardDrive class="h-3.5 w-3.5" />
+            <span>清理 Worktree 缓存</span>
+          </Button>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <Button variant="outline" :disabled="busy" @click="open = false">关闭</Button>
+          <Button variant="default" :disabled="busy" @click="handleSaveAndCleanup">
+            <Loader2 v-if="busy" class="h-3.5 w-3.5 animate-spin" />
+            <span>{{ busy ? '处理中...' : '保存策略并立即清理' }}</span>
+          </Button>
+        </div>
+      </div>
+    </template>
+  </Dialog>
+</template>

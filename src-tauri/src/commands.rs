@@ -11,15 +11,21 @@ use crate::models::{
     AppPathsInfo, AppSettings, AppVersionInfo, ArtifactManifest, ArtifactRecord, BranchInfo,
     BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord, ImportSummary,
     NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteDiffResult, RemoteInspectResult,
-    SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput, ServerProfile, TaskLogEvent,
-    TaskRecord, UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
-    WecomNotifyResult, WecomTestResult,
+    SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput, ServerProfile,
+    StorageCleanupResult, StorageStats, TaskLogEvent, TaskRecord, UpdateCheckResult,
+    UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret, WecomNotifyResult,
+    WecomTestResult,
 };
 use crate::notify::{
     capture_wecom_aibot_chat_id, format_deploy_markdown, format_rollback_markdown,
     send_wecom_markdown, send_windows_toast, DEFAULT_WECOM_WS_URL,
 };
 use crate::scanner::{scan_project_dir, scan_projects_batch};
+use crate::storage::{
+    cleanup_project_disk_data, cleanup_updates_cache, cleanup_worktrees,
+    clear_finished_task_logs, compute_storage_stats, delete_single_artifact,
+    prune_all_artifacts, prune_task_logs,
+};
 use crate::updater::{
     current_exe_path_string, current_version, detect_install_mode, download_and_apply_update,
     fetch_github_releases, open_url_in_browser,
@@ -106,6 +112,7 @@ pub fn update_project_settings(
 
 #[tauri::command]
 pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    cleanup_project_disk_data(&state.db, &state.worktrees_dir, &project_id);
     state.db.delete_project(&project_id)
 }
 
@@ -916,4 +923,95 @@ pub async fn compare_artifact_with_remote(
     tokio::task::spawn_blocking(move || diff_artifact_with_remote(&db, &environment_id, &artifact_id))
         .await
         .map_err(|e| AppError::Deploy(format!("远端文件差异比对线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn get_storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats> {
+    let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
+    let artifacts_dir = state.artifacts_dir.clone();
+    let worktrees_dir = state.worktrees_dir.clone();
+    let logs_dir = state.logs_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        compute_storage_stats(&db, &data_dir, &artifacts_dir, &worktrees_dir, &logs_dir)
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("统计存储空间异常: {e}"))))?
+}
+
+#[tauri::command]
+pub fn save_storage_settings(
+    state: State<'_, AppState>,
+    artifact_retention_count: u32,
+    task_log_retention_count: u32,
+) -> AppResult<AppSettings> {
+    state
+        .db
+        .save_storage_settings(artifact_retention_count, task_log_retention_count)
+}
+
+#[tauri::command]
+pub async fn run_storage_cleanup(
+    state: State<'_, AppState>,
+    clean_artifacts: bool,
+    clean_logs: bool,
+    clear_all_logs: bool,
+    clean_updates: bool,
+    clean_worktrees: bool,
+) -> AppResult<StorageCleanupResult> {
+    let db = Arc::clone(&state.db);
+    let locks = state.locks.clone();
+    let data_dir = state.data_dir.clone();
+    let worktrees_dir = state.worktrees_dir.clone();
+    let logs_dir = state.logs_dir.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let settings = db.get_app_settings()?;
+        let mut artifacts_removed = 0usize;
+        let mut logs_removed = 0usize;
+        let mut updates_removed = 0usize;
+        let mut worktrees_removed = 0usize;
+        let mut freed_bytes = 0u64;
+
+        if clean_artifacts {
+            let (r, f) = prune_all_artifacts(&db, settings.artifact_retention_count)?;
+            artifacts_removed += r;
+            freed_bytes += f;
+        }
+        if clear_all_logs {
+            let (r, f) = clear_finished_task_logs(&db, &logs_dir)?;
+            logs_removed += r;
+            freed_bytes += f;
+        } else if clean_logs {
+            let (r, f) = prune_task_logs(&db, &logs_dir, settings.task_log_retention_count)?;
+            logs_removed += r;
+            freed_bytes += f;
+        }
+        if clean_updates {
+            let (r, f) = cleanup_updates_cache(&data_dir);
+            updates_removed += r;
+            freed_bytes += f;
+        }
+        if clean_worktrees {
+            let (r, f) = cleanup_worktrees(&db, &worktrees_dir, &locks, true)?;
+            worktrees_removed += r;
+            freed_bytes += f;
+        }
+
+        Ok(StorageCleanupResult {
+            artifacts_removed,
+            logs_removed,
+            updates_removed,
+            worktrees_removed,
+            freed_bytes,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("存储清理线程异常: {e}"))))?
+}
+
+#[tauri::command]
+pub fn delete_artifact_item(state: State<'_, AppState>, artifact_id: String) -> AppResult<()> {
+    delete_single_artifact(&state.db, &artifact_id)?;
+    Ok(())
 }

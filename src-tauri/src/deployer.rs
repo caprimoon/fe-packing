@@ -6,6 +6,7 @@ use crate::models::{
     ArtifactFileEntry, ArtifactManifest, ConnectionTestResult, NginxRootCandidate, ReleaseMetadata,
     RemoteDiffResult, RemoteDirState, RemoteInspectResult, ServerProfileSecret, TaskRecord,
 };
+use crate::storage::prune_task_logs;
 use crate::validators::{shell_quote_posix, validate_remote_dir, RemotePaths};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use chrono::{TimeZone, Utc};
@@ -683,6 +684,9 @@ pub fn run_deploy_task(
                 elapsed,
             )?;
             sink.finish("success", Some(0));
+            if let Ok(settings) = db.get_app_settings() {
+                let _ = prune_task_logs(db, logs_dir, settings.task_log_retention_count);
+            }
             Ok(db
                 .list_tasks(Some(&project.id), Some(&env.id))?
                 .into_iter()
@@ -703,6 +707,9 @@ pub fn run_deploy_task(
                 elapsed,
             )?;
             sink.finish("failed", Some(1));
+            if let Ok(settings) = db.get_app_settings() {
+                let _ = prune_task_logs(db, logs_dir, settings.task_log_retention_count);
+            }
             Err(err)
         }
     }
@@ -922,6 +929,9 @@ pub fn run_rollback_task(
                 elapsed,
             )?;
             sink.finish("success", Some(0));
+            if let Ok(settings) = db.get_app_settings() {
+                let _ = prune_task_logs(db, logs_dir, settings.task_log_retention_count);
+            }
             Ok(db
                 .list_tasks(Some(&project.id), Some(&env.id))?
                 .into_iter()
@@ -942,6 +952,9 @@ pub fn run_rollback_task(
                 elapsed,
             )?;
             sink.finish("failed", Some(1));
+            if let Ok(settings) = db.get_app_settings() {
+                let _ = prune_task_logs(db, logs_dir, settings.task_log_retention_count);
+            }
             Err(err)
         }
     }

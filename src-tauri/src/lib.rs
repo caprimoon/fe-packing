@@ -9,6 +9,7 @@ pub mod locks;
 pub mod models;
 pub mod notify;
 pub mod scanner;
+pub mod storage;
 pub mod updater;
 pub mod validators;
 
@@ -38,13 +39,38 @@ pub fn run() {
             updater::ensure_exe_dir_backup_cleanup();
 
             let db = Arc::new(Database::open(&db_path)?);
+            let locks = TaskLocks::default();
             let operator = std::env::var("USERNAME")
                 .or_else(|_| std::env::var("USER"))
                 .unwrap_or_else(|_| "local-user".to_string());
 
+            // Background startup housekeeping: clear cached installers & enforce retention policies
+            {
+                let bg_db = Arc::clone(&db);
+                let bg_locks = locks.clone();
+                let bg_data = data_dir.clone();
+                let bg_wt = worktrees_dir.clone();
+                let bg_logs = logs_dir.clone();
+                std::thread::spawn(move || {
+                    let _ = storage::cleanup_updates_cache(&bg_data);
+                    if let Ok(settings) = bg_db.get_app_settings() {
+                        let _ = storage::prune_all_artifacts(
+                            &bg_db,
+                            settings.artifact_retention_count,
+                        );
+                        let _ = storage::prune_task_logs(
+                            &bg_db,
+                            &bg_logs,
+                            settings.task_log_retention_count,
+                        );
+                    }
+                    let _ = storage::cleanup_worktrees(&bg_db, &bg_wt, &bg_locks, false);
+                });
+            }
+
             app.manage(AppState {
                 db,
-                locks: TaskLocks::default(),
+                locks,
                 data_dir,
                 db_path,
                 artifacts_dir,
@@ -101,6 +127,10 @@ pub fn run() {
             commands::open_external_url,
             commands::open_artifact_output_folder,
             commands::compare_artifact_with_remote,
+            commands::get_storage_stats,
+            commands::save_storage_settings,
+            commands::run_storage_cleanup,
+            commands::delete_artifact_item,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FE Packing");

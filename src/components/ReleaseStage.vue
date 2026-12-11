@@ -21,6 +21,7 @@ import {
   Server,
   Settings2,
   ShieldAlert,
+  Trash2,
   AlertTriangle,
   Wifi,
   WifiOff,
@@ -77,6 +78,7 @@ const emit = defineEmits<{
   (e: 'clear-logs'): void
   (e: 'open-output-dir', artifactId: string | null): void
   (e: 'compare-remote-diff', artifact: ArtifactRecord): void
+  (e: 'delete-artifact', artifact: ArtifactRecord): void
 }>()
 
 const activeTab = ref<'workspace' | 'history'>('workspace')
@@ -626,6 +628,14 @@ const canRollback = computed(() => {
                     >
                       <FolderOpen class="h-3 w-3" />
                       <span>目录</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="inline-flex items-center rounded p-0.5 text-muted-foreground hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                      title="删除此归档产物"
+                      @click.stop="emit('delete-artifact', art)"
+                    >
+                      <Trash2 class="h-3 w-3" />
                     </button>
                   </div>
                 </div>

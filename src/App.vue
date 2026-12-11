@@ -11,6 +11,7 @@ import ServerManagerDialog from '@/components/ServerManagerDialog.vue'
 import ConfigImportExportDialog from '@/components/ConfigImportExportDialog.vue'
 import DeployConfirmDialog from '@/components/DeployConfirmDialog.vue'
 import NotificationSettingsDialog from '@/components/NotificationSettingsDialog.vue'
+import StorageDialog from '@/components/StorageDialog.vue'
 import UpdateDialog from '@/components/UpdateDialog.vue'
 import QuickSearchDialog from '@/components/QuickSearchDialog.vue'
 import Dialog from '@/components/ui/Dialog.vue'
@@ -67,6 +68,7 @@ const importExportOpen = ref(false)
 const quickSearchOpen = ref(false)
 const notificationSettingsOpen = ref(false)
 const updateDialogOpen = ref(false)
+const storageDialogOpen = ref(false)
 
 const deployConfirmOpen = ref(false)
 const deployConfirmMode = ref<'deploy' | 'rollback'>('deploy')
@@ -516,6 +518,20 @@ async function handleOpenOutputDir(artifactId: string | null) {
   }
 }
 
+async function handleDeleteArtifact(art: ArtifactRecord) {
+  toastError.value = null
+  try {
+    await api.deleteArtifactItem(art.id)
+    if (selectedArtifactId.value === art.id) {
+      selectedArtifactId.value = null
+    }
+    await refreshCurrentEnvData()
+    showSuccessToast(`已删除归档产物 ${art.commit_short_sha}`, 2500)
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
 async function handleCompareRemoteDiff(art: ArtifactRecord) {
   if (!selectedEnvironment.value) return
   comparingDiff.value = true
@@ -666,6 +682,7 @@ async function handleViewTaskLog(task: TaskRecord) {
       @open-quick-search="quickSearchOpen = true"
       @open-notification-settings="notificationSettingsOpen = true"
       @open-updates="updateDialogOpen = true"
+      @open-storage="storageDialogOpen = true"
     />
 
     <!-- Error Toast Banner -->
@@ -760,6 +777,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @clear-logs="logs = []"
         @open-output-dir="handleOpenOutputDir"
         @compare-remote-diff="handleCompareRemoteDiff"
+        @delete-artifact="handleDeleteArtifact"
       />
     </div>
 
@@ -799,6 +817,12 @@ async function handleViewTaskLog(task: TaskRecord) {
     <ConfigImportExportDialog
       v-model:open="importExportOpen"
       @imported="loadAllData"
+    />
+
+    <StorageDialog
+      v-model:open="storageDialogOpen"
+      @cleaned="refreshCurrentEnvData"
+      @settings-saved="(s) => (appSettings = s)"
     />
 
     <NotificationSettingsDialog

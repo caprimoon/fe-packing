@@ -2,6 +2,7 @@
 import {
   Bell,
   FolderPlus,
+  HardDrive,
   Search,
   Server,
   ArrowLeftRight,
@@ -23,6 +24,7 @@ defineEmits<{
   (e: 'open-quick-search'): void
   (e: 'open-notification-settings'): void
   (e: 'open-updates'): void
+  (e: 'open-storage'): void
 }>()
 </script>
 
@@ -92,6 +94,11 @@ defineEmits<{
       <Button variant="outline" size="default" @click="$emit('open-servers')">
         <Server class="h-3.5 w-3.5" />
         <span>服务器管理</span>
+      </Button>
+
+      <Button variant="outline" size="default" @click="$emit('open-storage')">
+        <HardDrive class="h-3.5 w-3.5" />
+        <span>存储清理</span>
       </Button>
 
       <Button variant="outline" size="default" @click="$emit('open-import-export')">

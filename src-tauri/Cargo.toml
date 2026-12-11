@@ -1,6 +1,6 @@
 [package]
 name = "fe-packing"
-version = "1.0.1"
+version = "1.0.2"
 description = "FE Packing - Windows 前端构建与发布工作台"
 authors = ["FE Packing"]
 edition = "2021"

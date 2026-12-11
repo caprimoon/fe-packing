@@ -21,6 +21,8 @@ import type {
   SaveProjectWithEnvsInput,
   SaveServerInput,
   ServerProfile,
+  StorageCleanupResult,
+  StorageStats,
   TaskLogEvent,
   TaskRecord,
   UpdateCheckResult,
@@ -191,4 +193,27 @@ export const api = {
     }),
   onUpdateProgress: (cb: (event: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>('update-progress', (e) => cb(e.payload)),
+
+  getStorageStats: () => invoke<StorageStats>('get_storage_stats'),
+  saveStorageSettings: (artifactRetentionCount: number, taskLogRetentionCount: number) =>
+    invoke<AppSettings>('save_storage_settings', {
+      artifactRetentionCount,
+      taskLogRetentionCount,
+    }),
+  runStorageCleanup: (params: {
+    cleanArtifacts?: boolean
+    cleanLogs?: boolean
+    clearAllLogs?: boolean
+    cleanUpdates?: boolean
+    cleanWorktrees?: boolean
+  }) =>
+    invoke<StorageCleanupResult>('run_storage_cleanup', {
+      cleanArtifacts: params.cleanArtifacts ?? false,
+      cleanLogs: params.cleanLogs ?? false,
+      clearAllLogs: params.clearAllLogs ?? false,
+      cleanUpdates: params.cleanUpdates ?? false,
+      cleanWorktrees: params.cleanWorktrees ?? false,
+    }),
+  deleteArtifactItem: (artifactId: string) =>
+    invoke<void>('delete_artifact_item', { artifactId }),
 }

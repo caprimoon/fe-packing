@@ -514,6 +514,7 @@ if (Test-Path $targetPath) {{
 try {{
     Copy-Item -Path $sourcePath -Destination $targetPath -Force
     Remove-Item $backupPath -Force -ErrorAction SilentlyContinue
+    Remove-Item $sourcePath -Force -ErrorAction SilentlyContinue
 }} catch {{
     if ((Test-Path $backupPath) -and -not (Test-Path $targetPath)) {{
         Move-Item -Path $backupPath -Destination $targetPath -Force -ErrorAction SilentlyContinue

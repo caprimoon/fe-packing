@@ -5,6 +5,7 @@ use crate::locks::TaskLocks;
 use crate::models::{
     ArtifactFileEntry, ArtifactManifest, ArtifactRecord, TaskLogEvent, TaskRecord,
 };
+use crate::storage::{prune_artifacts_for_environment, prune_task_logs};
 use crate::validators::{validate_branch_or_sha, validate_out_dir, validate_script_name};
 use chrono::Utc;
 use flate2::write::GzEncoder;
@@ -189,6 +190,24 @@ pub fn run_build_task<S: LogSink + 'static>(
                 elapsed_ms,
             )?;
             sink.finish("success", Some(0));
+            if let Ok(settings) = db.get_app_settings() {
+                if let Ok((pruned, _)) = prune_artifacts_for_environment(
+                    db,
+                    environment_id,
+                    settings.artifact_retention_count,
+                ) {
+                    if pruned > 0 {
+                        sink.log(
+                            "system",
+                            &format!(
+                                "已按保留策略清理 {pruned} 份早期归档产物（当前每环境保留最近 {} 份）",
+                                settings.artifact_retention_count
+                            ),
+                        );
+                    }
+                }
+                let _ = prune_task_logs(db, &paths.logs_dir, settings.task_log_retention_count);
+            }
             let updated_task = db
                 .list_tasks(Some(project_id), Some(environment_id))?
                 .into_iter()
@@ -210,6 +229,9 @@ pub fn run_build_task<S: LogSink + 'static>(
                 elapsed_ms,
             )?;
             sink.finish("failed", exit_code);
+            if let Ok(settings) = db.get_app_settings() {
+                let _ = prune_task_logs(db, &paths.logs_dir, settings.task_log_retention_count);
+            }
             Err(err)
         }
     }
