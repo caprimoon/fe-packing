@@ -116,12 +116,23 @@ export interface ReleaseMetadata {
   archive_sha256: string
   deployed_at: string
   operator: string
+  index_html_sha256?: string | null
+  file_count?: number | null
 }
 
 export interface RemoteDirState {
   exists: boolean
   has_index_html: boolean
   release: ReleaseMetadata | null
+  index_html_sha256?: string | null
+  index_html_mtime?: string | null
+  file_count?: number | null
+  detected_commit_sha?: string | null
+  detected_branch?: string | null
+  metadata_tampered?: boolean
+  matched_artifact_id?: string | null
+  matched_commit_short_sha?: string | null
+  matched_branch?: string | null
 }
 
 export interface RemoteInspectResult {
@@ -135,6 +146,18 @@ export interface RemoteInspectResult {
   previous: RemoteDirState
   health_http_ok: boolean | null
   health_http_status: number | null
+}
+
+export interface RemoteDiffResult {
+  identical: boolean
+  index_html_matched: boolean
+  local_file_count: number
+  remote_file_count: number
+  local_index_sha256: string | null
+  remote_index_sha256: string | null
+  added: string[]
+  modified: string[]
+  removed: string[]
 }
 
 export interface EnvironmentRecord {

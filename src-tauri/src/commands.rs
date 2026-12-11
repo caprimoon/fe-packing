@@ -1,8 +1,8 @@
 use crate::builder::{run_build_task, BuildPaths, FileAndCallbackLogSink, LogSink};
 use crate::db::Database;
 use crate::deployer::{
-    inspect_remote_environment, run_deploy_task, run_rollback_task, scan_server_nginx_roots,
-    test_ssh_connection,
+    diff_artifact_with_remote, inspect_remote_environment, run_deploy_task, run_rollback_task,
+    scan_server_nginx_roots, test_ssh_connection, unpack_tar_gz_to_dir,
 };
 use crate::error::{AppError, AppResult};
 use crate::git_ops::{list_branches, pull_branch, refresh_branches, sync_branch};
@@ -10,7 +10,7 @@ use crate::locks::TaskLocks;
 use crate::models::{
     AppPathsInfo, AppSettings, AppVersionInfo, ArtifactManifest, ArtifactRecord, BranchInfo,
     BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord, ImportSummary,
-    NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteInspectResult,
+    NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteDiffResult, RemoteInspectResult,
     SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput, ServerProfile, TaskLogEvent,
     TaskRecord, UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
     WecomNotifyResult, WecomTestResult,
@@ -848,4 +848,72 @@ pub async fn download_and_install_update(
 #[tauri::command]
 pub fn open_external_url(url: String) -> AppResult<()> {
     open_url_in_browser(&url)
+}
+
+#[tauri::command]
+pub fn open_artifact_output_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    environment_id: String,
+    artifact_id: Option<String>,
+) -> AppResult<String> {
+    let env = state.db.get_environment(&environment_id)?;
+    let target_dir = if let Some(aid) = artifact_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let art = state.db.get_artifact(aid)?;
+        let archive_path = PathBuf::from(&art.archive_path);
+        if !archive_path.exists() {
+            return Err(AppError::NotFound(format!(
+                "产物压缩包不存在: {}",
+                archive_path.display()
+            )));
+        }
+        let archive_parent = archive_path
+            .parent()
+            .ok_or_else(|| AppError::NotFound("无法解析产物归档目录".into()))?;
+        let out_folder_name = PathBuf::from(&env.out_dir)
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("dist"));
+        let unpacked_dir = archive_parent.join(out_folder_name);
+        if !unpacked_dir.join("index.html").exists() {
+            std::fs::create_dir_all(&unpacked_dir)?;
+            unpack_tar_gz_to_dir(&archive_path, &unpacked_dir)?;
+        }
+        unpacked_dir
+    } else {
+        let project = state.db.get_project(&project_id)?;
+        let repo_root = PathBuf::from(&project.repo_path);
+        let repo_out = repo_root.join(&env.out_dir);
+        if repo_out.exists() && repo_out.is_dir() {
+            repo_out
+        } else if repo_root.exists() && repo_root.is_dir() {
+            repo_root
+        } else {
+            return Err(AppError::NotFound(format!(
+                "项目本地目录不存在: {}",
+                repo_root.display()
+            )));
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&target_dir)
+            .spawn()
+            .map_err(|e| AppError::Io(e))?;
+    }
+    Ok(target_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn compare_artifact_with_remote(
+    state: State<'_, AppState>,
+    environment_id: String,
+    artifact_id: String,
+) -> AppResult<RemoteDiffResult> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || diff_artifact_with_remote(&db, &environment_id, &artifact_id))
+        .await
+        .map_err(|e| AppError::Deploy(format!("远端文件差异比对线程异常: {e}")))?
 }

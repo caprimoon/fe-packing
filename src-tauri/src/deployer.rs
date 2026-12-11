@@ -3,16 +3,18 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::locks::TaskLocks;
 use crate::models::{
-    ArtifactManifest, ConnectionTestResult, NginxRootCandidate, ReleaseMetadata, RemoteDirState,
-    RemoteInspectResult, ServerProfileSecret, TaskRecord,
+    ArtifactFileEntry, ArtifactManifest, ConnectionTestResult, NginxRootCandidate, ReleaseMetadata,
+    RemoteDiffResult, RemoteDirState, RemoteInspectResult, ServerProfileSecret, TaskRecord,
 };
 use crate::validators::{shell_quote_posix, validate_remote_dir, RemotePaths};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 use flate2::read::GzDecoder;
+use regex::Regex;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use ssh2::Session;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -195,20 +197,58 @@ impl RemoteTransport for SshTransport {
         let q_dir = shell_quote_posix(dir);
         let q_idx = shell_quote_posix(&format!("{dir}/index.html"));
         let q_meta = shell_quote_posix(&format!("{dir}/.fe-packing-release.json"));
+        let q_ver = shell_quote_posix(&format!("{dir}/version.json"));
         let cmd = format!(
             "if [ -d {q_dir} ]; then echo EXISTS=1; else echo EXISTS=0; fi; \
-             if [ -f {q_idx} ]; then echo IDX=1; else echo IDX=0; fi; \
-             if [ -f {q_meta} ]; then echo META_BEGIN; cat {q_meta}; echo ''; echo META_END; fi"
+             if [ -f {q_idx} ]; then echo IDX=1; \
+               if command -v sha256sum >/dev/null 2>&1; then echo IDX_SHA=$(sha256sum {q_idx} | awk '{{print $1}}'); \
+               elif command -v shasum >/dev/null 2>&1; then echo IDX_SHA=$(shasum -a 256 {q_idx} | awk '{{print $1}}'); fi; \
+               if command -v stat >/dev/null 2>&1; then echo IDX_MTIME=$(stat -c '%Y' {q_idx} 2>/dev/null || echo ''); fi; \
+               echo IDX_HEAD_BEGIN; head -c 4096 {q_idx} 2>/dev/null; echo ''; echo IDX_HEAD_END; \
+             else echo IDX=0; fi; \
+             if [ -d {q_dir} ]; then echo FILE_COUNT=$(find {q_dir} -type f ! -name '.fe-packing-release.json' ! -name '.fe-packing-payload.tar.gz' 2>/dev/null | wc -l); fi; \
+             if [ -f {q_meta} ]; then echo META_BEGIN; cat {q_meta}; echo ''; echo META_END; fi; \
+             if [ -f {q_ver} ]; then echo VER_JSON_BEGIN; head -c 4096 {q_ver} 2>/dev/null; echo ''; echo VER_JSON_END; fi"
         );
         let out = self.exec(&cmd)?;
         let exists = out.stdout.contains("EXISTS=1");
         let has_index_html = out.stdout.contains("IDX=1");
         let release = extract_between(&out.stdout, "META_BEGIN\n", "\nMETA_END")
             .and_then(|json_str| serde_json::from_str::<ReleaseMetadata>(json_str.trim()).ok());
+        let index_html_sha256 = extract_kv_line(&out.stdout, "IDX_SHA=")
+            .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
+        let index_html_mtime = extract_kv_line(&out.stdout, "IDX_MTIME=")
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|secs| Utc.timestamp_opt(secs, 0).single())
+            .map(|dt| dt.to_rfc3339());
+        let file_count = extract_kv_line(&out.stdout, "FILE_COUNT=")
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let idx_head = extract_between(&out.stdout, "IDX_HEAD_BEGIN\n", "\nIDX_HEAD_END")
+            .unwrap_or_default();
+        let ver_json = extract_between(&out.stdout, "VER_JSON_BEGIN\n", "\nVER_JSON_END");
+        let (detected_commit_sha, detected_branch) =
+            parse_embedded_version_info(&idx_head, ver_json.as_deref());
+
+        let metadata_tampered = compute_metadata_tampered(
+            release.as_ref(),
+            index_html_sha256.as_deref(),
+            file_count,
+            detected_commit_sha.as_deref(),
+        );
+
         Ok(RemoteDirState {
             exists,
             has_index_html,
             release,
+            index_html_sha256,
+            index_html_mtime,
+            file_count,
+            detected_commit_sha,
+            detected_branch,
+            metadata_tampered,
+            matched_artifact_id: None,
+            matched_commit_short_sha: None,
+            matched_branch: None,
         })
     }
 
@@ -438,14 +478,79 @@ pub fn inspect_remote_environment(db: &Database, environment_id: &str) -> AppRes
     let server = db.get_server_with_secret(server_id)?;
 
     let (transport, _, _) = SshTransport::connect(&server, false)?;
-    let status = inspect_remote_with_transport(
+    let mut status = inspect_remote_with_transport(
         &transport,
         &env.id,
         &paths,
         env.health_check_url.as_deref(),
     );
+
+    if status.current.exists
+        && (status.current.release.is_none() || status.current.metadata_tampered)
+    {
+        if let Some(ref live_sha) = status.current.index_html_sha256 {
+            if let Ok(artifacts) = db.list_artifacts(&env.project_id, Some(&env.id)) {
+                for art in artifacts.into_iter().take(50) {
+                    if let Ok(raw) = std::fs::read_to_string(&art.manifest_path) {
+                        if let Ok(manifest) = serde_json::from_str::<ArtifactManifest>(&raw) {
+                            let matched_idx = manifest
+                                .files
+                                .iter()
+                                .find(|f| f.rel_path == "index.html")
+                                .is_some_and(|f| f.sha256.eq_ignore_ascii_case(live_sha));
+                            if matched_idx {
+                                status.current.matched_artifact_id = Some(art.id);
+                                status.current.matched_commit_short_sha = Some(art.commit_short_sha);
+                                status.current.matched_branch = Some(art.branch);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     db.update_environment_remote_status(&env.id, &status)?;
     Ok(status)
+}
+
+pub fn diff_artifact_with_remote(
+    db: &Database,
+    environment_id: &str,
+    artifact_id: &str,
+) -> AppResult<RemoteDiffResult> {
+    let env = db.get_environment(environment_id)?;
+    let remote_dir = env
+        .remote_dir
+        .as_deref()
+        .ok_or_else(|| AppError::Validation("该环境尚未配置远端部署目录".into()))?;
+    let paths = validate_remote_dir(remote_dir)?;
+    let server_id = env
+        .server_id
+        .as_deref()
+        .ok_or_else(|| AppError::Validation("该环境尚未绑定目标服务器".into()))?;
+    let server = db.get_server_with_secret(server_id)?;
+    let artifact = db.get_artifact(artifact_id)?;
+    if artifact.project_id != env.project_id {
+        return Err(AppError::Validation("构建产物不属于当前项目".into()));
+    }
+    let raw_manifest = std::fs::read_to_string(&artifact.manifest_path)?;
+    let manifest: ArtifactManifest = serde_json::from_str(&raw_manifest)?;
+
+    let (transport, _, _) = SshTransport::connect(&server, false)?;
+    let q_dir = shell_quote_posix(&paths.current);
+    let cmd = format!(
+        "if [ ! -d {q_dir} ]; then echo DIR_MISSING=1; \
+         else cd {q_dir} && (find . -type f ! -name '.fe-packing-release.json' ! -name '.fe-packing-payload.tar.gz' -exec sha256sum {{}} + 2>/dev/null || find . -type f ! -name '.fe-packing-release.json' ! -name '.fe-packing-payload.tar.gz' -exec shasum -a 256 {{}} + 2>/dev/null); fi"
+    );
+    let out = transport.exec(&cmd)?;
+    let remote_map = if out.stdout.contains("DIR_MISSING=1") {
+        HashMap::new()
+    } else {
+        parse_remote_sha256_listing(&out.stdout)
+    };
+    Ok(compute_manifest_remote_diff(&manifest.files, &remote_map))
 }
 
 pub fn run_deploy_task(
@@ -520,6 +625,12 @@ pub fn run_deploy_task(
         let manifest_str = std::fs::read_to_string(&artifact.manifest_path)?;
         let manifest: ArtifactManifest = serde_json::from_str(&manifest_str)?;
 
+        let index_html_sha256 = manifest
+            .files
+            .iter()
+            .find(|f| f.rel_path == "index.html")
+            .map(|f| f.sha256.clone());
+
         let release = ReleaseMetadata {
             project_id: project.id.clone(),
             project_name: project.name.clone(),
@@ -533,6 +644,8 @@ pub fn run_deploy_task(
             archive_sha256: artifact.archive_sha256.clone(),
             deployed_at: Utc::now().to_rfc3339(),
             operator: operator.to_string(),
+            index_html_sha256,
+            file_count: Some(manifest.file_count),
         };
 
         let outcome = execute_deploy_transaction(
@@ -904,11 +1017,7 @@ fn check_http_health(url: Option<&str>) -> (Option<bool>, Option<u16>) {
 }
 
 fn empty_dir_state() -> RemoteDirState {
-    RemoteDirState {
-        exists: false,
-        has_index_html: false,
-        release: None,
-    }
+    RemoteDirState::default()
 }
 
 pub fn scan_server_nginx_roots(
@@ -1157,7 +1266,209 @@ fn process_nginx_statement(stmt: &str, stack: &mut [NginxScope]) {
 }
 
 // Helper for extracting tar.gz locally (used by LocalMockTransport in tests)
-#[allow(dead_code)]
+fn extract_kv_line(text: &str, prefix: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn looks_like_commit_sha(val: &str) -> bool {
+    let s = val.trim();
+    (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn parse_embedded_version_info(
+    index_html_head: &str,
+    version_json: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut commit_sha: Option<String> = None;
+    let mut branch: Option<String> = None;
+
+    if let Some(raw_json) = version_json.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
+            for key in ["commitSha", "commit_sha", "commit", "sha", "gitCommit"] {
+                if let Some(s) = val.get(key).and_then(Value::as_str) {
+                    if looks_like_commit_sha(s) {
+                        commit_sha = Some(s.trim().to_string());
+                        break;
+                    }
+                }
+            }
+            for key in ["branch", "gitBranch", "git_branch"] {
+                if let Some(s) = val.get(key).and_then(Value::as_str) {
+                    let b = s.trim();
+                    if !b.is_empty() {
+                        branch = Some(b.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if commit_sha.is_none() {
+        let meta_re = Regex::new(
+            r#"(?i)<meta\s+[^>]*name\s*=\s*["'](?:app-commit|git-commit|commit-sha|version-commit)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+        )
+        .unwrap();
+        let meta_rev_re = Regex::new(
+            r#"(?i)<meta\s+[^>]*content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["'](?:app-commit|git-commit|commit-sha|version-commit)["']"#,
+        )
+        .unwrap();
+        let comment_re = Regex::new(r"(?i)<!--[^>]*\bcommit\s*[:=]\s*([0-9a-f]{7,40})\b").unwrap();
+
+        if let Some(cap) = meta_re
+            .captures(index_html_head)
+            .or_else(|| meta_rev_re.captures(index_html_head))
+            .or_else(|| comment_re.captures(index_html_head))
+        {
+            if let Some(m) = cap.get(1) {
+                if looks_like_commit_sha(m.as_str()) {
+                    commit_sha = Some(m.as_str().trim().to_string());
+                }
+            }
+        }
+    }
+
+    if branch.is_none() {
+        let branch_re = Regex::new(
+            r#"(?i)<meta\s+[^>]*name\s*=\s*["'](?:app-branch|git-branch)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+        )
+        .unwrap();
+        let branch_rev_re = Regex::new(
+            r#"(?i)<meta\s+[^>]*content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["'](?:app-branch|git-branch)["']"#,
+        )
+        .unwrap();
+        if let Some(cap) = branch_re
+            .captures(index_html_head)
+            .or_else(|| branch_rev_re.captures(index_html_head))
+        {
+            if let Some(m) = cap.get(1) {
+                let b = m.as_str().trim();
+                if !b.is_empty() {
+                    branch = Some(b.to_string());
+                }
+            }
+        }
+    }
+
+    (commit_sha, branch)
+}
+
+fn compute_metadata_tampered(
+    release: Option<&ReleaseMetadata>,
+    live_index_sha: Option<&str>,
+    live_file_count: Option<usize>,
+    detected_commit_sha: Option<&str>,
+) -> bool {
+    let Some(rel) = release else {
+        return false;
+    };
+    if let (Some(expected), Some(actual)) = (rel.index_html_sha256.as_deref(), live_index_sha) {
+        if !expected.eq_ignore_ascii_case(actual) {
+            return true;
+        }
+    }
+    if let (Some(expected_cnt), Some(actual_cnt)) = (rel.file_count, live_file_count) {
+        if expected_cnt != actual_cnt {
+            return true;
+        }
+    }
+    if let Some(detected) = detected_commit_sha {
+        let d = detected.to_ascii_lowercase();
+        let r_full = rel.commit_sha.to_ascii_lowercase();
+        let r_short = rel.commit_short_sha.to_ascii_lowercase();
+        if !(r_full.starts_with(&d) || d.starts_with(&r_full) || d.starts_with(&r_short)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn parse_remote_sha256_listing(stdout: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(hash_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(path_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if hash_raw.len() != 64 || !hash_raw.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rel = path_raw
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .replace('\\', "/");
+        if !rel.is_empty() {
+            map.insert(rel, hash_raw.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+pub fn compute_manifest_remote_diff(
+    local_files: &[ArtifactFileEntry],
+    remote_map: &HashMap<String, String>,
+) -> RemoteDiffResult {
+    let mut local_map: HashMap<String, String> = HashMap::with_capacity(local_files.len());
+    for entry in local_files {
+        local_map.insert(
+            entry.rel_path.replace('\\', "/"),
+            entry.sha256.to_ascii_lowercase(),
+        );
+    }
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+
+    for (path, local_sha) in &local_map {
+        match remote_map.get(path) {
+            None => added.push(path.clone()),
+            Some(remote_sha) if remote_sha != local_sha => modified.push(path.clone()),
+            _ => {}
+        }
+    }
+    for path in remote_map.keys() {
+        if !local_map.contains_key(path) {
+            removed.push(path.clone());
+        }
+    }
+
+    added.sort();
+    modified.sort();
+    removed.sort();
+
+    let local_index_sha256 = local_map.get("index.html").cloned();
+    let remote_index_sha256 = remote_map.get("index.html").cloned();
+    let index_html_matched = matches!(
+        (&local_index_sha256, &remote_index_sha256),
+        (Some(l), Some(r)) if l == r
+    );
+    let identical = added.is_empty() && modified.is_empty() && removed.is_empty();
+
+    RemoteDiffResult {
+        identical,
+        index_html_matched,
+        local_file_count: local_map.len(),
+        remote_file_count: remote_map.len(),
+        local_index_sha256,
+        remote_index_sha256,
+        added,
+        modified,
+        removed,
+    }
+}
+
 pub fn unpack_tar_gz_to_dir(archive: &Path, dst: &Path) -> AppResult<()> {
     let f = std::fs::File::open(archive)?;
     let dec = GzDecoder::new(f);
@@ -1213,6 +1524,15 @@ mod tests {
                 exists,
                 has_index_html,
                 release,
+                index_html_sha256: None,
+                index_html_mtime: None,
+                file_count: None,
+                detected_commit_sha: None,
+                detected_branch: None,
+                metadata_tampered: false,
+                matched_artifact_id: None,
+                matched_commit_short_sha: None,
+                matched_branch: None,
             })
         }
 
@@ -1327,7 +1647,7 @@ mod tests {
 
         let release = ReleaseMetadata {
             project_id: "p1".into(),
-            project_name: "digital-factory-web".into(),
+            project_name: "demo-web".into(),
             environment_id: "e1".into(),
             environment_name: "207".into(),
             branch: "develop".into(),
@@ -1338,6 +1658,8 @@ mod tests {
             archive_sha256: "abc".into(),
             deployed_at: Utc::now().to_rfc3339(),
             operator: "tester".into(),
+            index_html_sha256: Some(manifest.files[0].sha256.clone()),
+            file_count: Some(1),
         };
 
         (tar_path, manifest, release)
@@ -1440,5 +1762,45 @@ mod tests {
         assert_eq!(items[2].server_name.as_deref(), Some("demo-portal"));
         assert_eq!(items[3].path, "/var/www/portal");
         assert_eq!(items[3].port, "443");
+    }
+
+    #[test]
+    fn parses_embedded_version_and_computes_remote_diff() {
+        let html = r#"<!doctype html><html><head>
+            <meta name="app-commit" content="5b58afd491a2" />
+            <meta content="master" name="app-branch" />
+        </head></html>"#;
+        let (sha, branch) = parse_embedded_version_info(html, None);
+        assert_eq!(sha.as_deref(), Some("5b58afd491a2"));
+        assert_eq!(branch.as_deref(), Some("master"));
+
+        let ver_json = r#"{"commitSha":"99887766aabb","branch":"develop"}"#;
+        let (sha2, branch2) = parse_embedded_version_info("<html></html>", Some(ver_json));
+        assert_eq!(sha2.as_deref(), Some("99887766aabb"));
+        assert_eq!(branch2.as_deref(), Some("develop"));
+
+        let listing = "\
+1111111111111111111111111111111111111111111111111111111111111111  ./index.html
+2222222222222222222222222222222222222222222222222222222222222222  ./assets/old.js
+";
+        let remote_map = parse_remote_sha256_listing(listing);
+        let local_files = vec![
+            ArtifactFileEntry {
+                rel_path: "index.html".into(),
+                bytes: 100,
+                sha256: "1111111111111111111111111111111111111111111111111111111111111111".into(),
+            },
+            ArtifactFileEntry {
+                rel_path: "assets/new.js".into(),
+                bytes: 200,
+                sha256: "3333333333333333333333333333333333333333333333333333333333333333".into(),
+            },
+        ];
+        let diff = compute_manifest_remote_diff(&local_files, &remote_map);
+        assert!(!diff.identical);
+        assert!(diff.index_html_matched);
+        assert_eq!(diff.added, vec!["assets/new.js"]);
+        assert!(diff.modified.is_empty());
+        assert_eq!(diff.removed, vec!["assets/old.js"]);
     }
 }

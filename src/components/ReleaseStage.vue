@@ -8,7 +8,9 @@ import {
   ArrowUpDown,
   CheckCircle2,
   Clock,
+  FileDiff,
   FileText,
+  FolderOpen,
   GitBranch,
   Hammer,
   History,
@@ -54,6 +56,7 @@ const props = defineProps<{
   busy: boolean
   activeTaskType: 'build' | 'deploy' | 'rollback' | null
   inspectingRemote: boolean
+  comparingDiff?: boolean
   logs: TaskLogEvent[]
   activeTaskLabel: string | null
   lastTaskStatus: string | null
@@ -72,6 +75,8 @@ const emit = defineEmits<{
   (e: 'edit-env', env: EnvironmentRecord): void
   (e: 'view-task-log', task: TaskRecord): void
   (e: 'clear-logs'): void
+  (e: 'open-output-dir', artifactId: string | null): void
+  (e: 'compare-remote-diff', artifact: ArtifactRecord): void
 }>()
 
 const activeTab = ref<'workspace' | 'history'>('workspace')
@@ -87,8 +92,17 @@ const selectedArtifact = computed(() => {
 })
 
 const remoteStatus = computed(() => props.environment?.last_remote_status ?? null)
-const remoteRelease = computed(() => remoteStatus.value?.current?.release ?? null)
+const remoteCurrent = computed(() => remoteStatus.value?.current ?? null)
+const remoteRelease = computed(() => remoteCurrent.value?.release ?? null)
 const prevRelease = computed(() => remoteStatus.value?.previous?.release ?? null)
+
+function commitShaMatches(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false
+  const la = a.trim().toLowerCase()
+  const lb = b.trim().toLowerCase()
+  if (la.length < 7 || lb.length < 7) return false
+  return la.startsWith(lb) || lb.startsWith(la)
+}
 
 const masterBranch = computed(() => {
   return (
@@ -105,6 +119,19 @@ function isLatestMasterArtifact(art: ArtifactRecord): boolean {
 }
 
 function isLiveRemoteArtifact(art: ArtifactRecord): boolean {
+  const cur = remoteCurrent.value
+  if (!cur?.exists) return false
+
+  if (cur.matched_artifact_id && cur.matched_artifact_id === art.id) {
+    return true
+  }
+  if (commitShaMatches(cur.detected_commit_sha, art.commit_sha)) {
+    return true
+  }
+  if (cur.metadata_tampered) {
+    return false
+  }
+
   const live = remoteRelease.value
   if (!live) return false
   return (
@@ -520,7 +547,19 @@ const canRollback = computed(() => {
               </div>
               <div class="flex items-center justify-between text-[11px]">
                 <span class="text-muted-foreground">产物输出目录</span>
-                <code class="font-mono text-foreground">{{ environment.out_dir }}/</code>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-primary hover:bg-primary/10 hover:underline transition-colors cursor-pointer"
+                  :title="
+                    selectedArtifact
+                      ? `在资源管理器中打开已归档产物 ${selectedArtifact.commit_short_sha} 的 ${environment.out_dir}/ 文件夹`
+                      : `在资源管理器中打开项目本地 ${environment.out_dir}/ 文件夹`
+                  "
+                  @click="emit('open-output-dir', selectedArtifact?.id ?? null)"
+                >
+                  <FolderOpen class="h-3 w-3" />
+                  <span>{{ environment.out_dir }}/</span>
+                </button>
               </div>
             </div>
 
@@ -575,9 +614,20 @@ const canRollback = computed(() => {
                 <div class="mt-1 truncate text-[11px] text-muted-foreground">
                   {{ art.commit_message }}
                 </div>
-                <div class="mt-1.5 flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                <div class="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-muted-foreground">
                   <span>{{ art.file_count }} 文件 · {{ formatBytes(art.total_bytes) }}</span>
-                  <span>SHA256: {{ art.archive_sha256.slice(0, 12) }}</span>
+                  <div class="flex items-center gap-2">
+                    <span>SHA256: {{ art.archive_sha256.slice(0, 12) }}</span>
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-sans text-primary hover:bg-primary/10 cursor-pointer"
+                      :title="`打开此构建产物的 ${environment.out_dir}/ 文件夹`"
+                      @click.stop="emit('open-output-dir', art.id)"
+                    >
+                      <FolderOpen class="h-3 w-3" />
+                      <span>目录</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -585,13 +635,24 @@ const canRollback = computed(() => {
 
           <!-- Right: Deploy & Rollback Comparison -->
           <section class="flex flex-col rounded-lg border border-border bg-card p-4 shadow-2xs">
-            <div class="flex items-center justify-between border-b border-border pb-3">
+            <div class="flex items-center justify-between gap-2 border-b border-border pb-3">
               <div>
                 <h2 class="text-xs font-semibold text-foreground">2. 版本对照与远端发布 / 回滚</h2>
                 <p class="mt-0.5 text-[11px] text-muted-foreground">
                   先传至 -temp 并校验完整性，再原子轮换至正式目录并保留 -bak
                 </p>
               </div>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="!selectedArtifact || !environment.server_id || !environment.remote_dir || !!comparingDiff"
+                title="逐文件比对当前选中产物与线上正式目录的所有文件 SHA256 差异"
+                @click="selectedArtifact && emit('compare-remote-diff', selectedArtifact)"
+              >
+                <Loader2 v-if="comparingDiff" class="h-3.5 w-3.5 animate-spin" />
+                <FileDiff v-else class="h-3.5 w-3.5" />
+                <span>{{ comparingDiff ? '比对中...' : '对比文件差异' }}</span>
+              </Button>
             </div>
 
             <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -635,8 +696,27 @@ const canRollback = computed(() => {
 
               <!-- Live Remote Box -->
               <div class="rounded-md border border-border bg-muted/30 p-3 text-xs space-y-1.5">
-                <div class="text-[11px] font-semibold text-emerald-700">线上当前版本</div>
-                <template v-if="remoteRelease">
+                <div class="flex items-center justify-between gap-1.5">
+                  <span class="text-[11px] font-semibold text-emerald-700">线上当前版本</span>
+                  <Badge
+                    v-if="remoteCurrent?.metadata_tampered"
+                    variant="warning"
+                    class="px-1 py-0 text-[10px]"
+                    title="远端实际 index.html 或文件数量与 .fe-packing-release.json 记录不符，可能已被外部工具覆盖"
+                  >
+                    已被外部覆盖
+                  </Badge>
+                  <Badge
+                    v-else-if="!remoteRelease && (remoteCurrent?.detected_commit_sha || remoteCurrent?.matched_commit_short_sha)"
+                    variant="outline"
+                    class="px-1 py-0 text-[10px] border-blue-300 text-blue-700 bg-blue-50"
+                  >
+                    {{ remoteCurrent?.detected_commit_sha ? '嵌入版本标识' : '内容指纹匹配' }}
+                  </Badge>
+                </div>
+
+                <!-- Case 1: Valid FE Packing metadata (not tampered) -->
+                <template v-if="remoteRelease && !remoteCurrent?.metadata_tampered">
                   <div class="font-mono text-sm font-semibold text-foreground">
                     {{ remoteRelease.commit_short_sha }}
                   </div>
@@ -647,15 +727,57 @@ const canRollback = computed(() => {
                     部署：{{ formatTime(remoteRelease.deployed_at) }}
                   </div>
                   <div class="truncate font-mono text-[10px] text-muted-foreground">
-                    操作人: {{ remoteRelease.operator }}
+                    <template v-if="remoteCurrent?.index_html_sha256">
+                      index: {{ remoteCurrent.index_html_sha256.slice(0, 12) }} · {{ remoteCurrent.file_count ?? '-' }} 文件
+                    </template>
+                    <template v-else>
+                      操作人: {{ remoteRelease.operator }}
+                    </template>
                   </div>
                 </template>
+
+                <!-- Case 2: Tampered or non-FE-Packing upload, but embedded commit / local fingerprint matched -->
+                <template v-else-if="remoteCurrent?.exists && (remoteCurrent.detected_commit_sha || remoteCurrent.matched_commit_short_sha)">
+                  <div class="font-mono text-sm font-semibold text-foreground">
+                    {{ (remoteCurrent.detected_commit_sha || remoteCurrent.matched_commit_short_sha || '').slice(0, 8) }}
+                  </div>
+                  <div class="truncate text-[11px] text-muted-foreground">
+                    分支：{{ remoteCurrent.detected_branch || remoteCurrent.matched_branch || '未知' }}
+                  </div>
+                  <div v-if="remoteCurrent.index_html_mtime" class="text-[11px] text-muted-foreground">
+                    修改：{{ formatTime(remoteCurrent.index_html_mtime) }}
+                  </div>
+                  <div class="truncate font-mono text-[10px] text-muted-foreground">
+                    <template v-if="remoteCurrent.index_html_sha256">
+                      index: {{ remoteCurrent.index_html_sha256.slice(0, 12) }} · {{ remoteCurrent.file_count ?? '-' }} 文件
+                    </template>
+                  </div>
+                </template>
+
+                <!-- Case 3: Remote dir exists without metadata or recognized version -->
+                <template v-else-if="remoteStatus?.reachable && remoteCurrent?.exists">
+                  <div class="text-[11px] font-medium text-amber-800">
+                    {{
+                      remoteCurrent.metadata_tampered
+                        ? '线上文件已被外部覆盖（旧发布记录已失效）'
+                        : '非 FE Packing 上传（未检测到版本标识）'
+                    }}
+                  </div>
+                  <div v-if="remoteCurrent.index_html_mtime" class="text-[11px] text-muted-foreground">
+                    文件时间：{{ formatTime(remoteCurrent.index_html_mtime) }}
+                  </div>
+                  <div v-if="remoteCurrent.index_html_sha256" class="truncate font-mono text-[10px] text-muted-foreground">
+                    index: {{ remoteCurrent.index_html_sha256.slice(0, 12) }} · {{ remoteCurrent.file_count ?? '-' }} 文件
+                  </div>
+                  <div class="text-[10px] text-muted-foreground">
+                    可点击右上角「对比文件差异」核验线上文件
+                  </div>
+                </template>
+
                 <div v-else class="py-4 text-xs text-muted-foreground">
                   {{
                     remoteStatus?.reachable
-                      ? remoteStatus.current.exists
-                        ? '线上存在目录，但尚无 FE Packing 发布元数据'
-                        : '远端目录尚为空'
+                      ? '远端目录尚为空'
                       : '点击「检测远端状态」获取线上版本'
                   }}
                 </div>

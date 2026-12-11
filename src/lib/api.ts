@@ -15,6 +15,7 @@ import type {
   NginxRootCandidate,
   ProjectRecord,
   ProjectScanResult,
+  RemoteDiffResult,
   RemoteInspectResult,
   SaveAppSettingsInput,
   SaveProjectWithEnvsInput,
@@ -173,6 +174,21 @@ export const api = {
       githubProxyUrl: params.githubProxyUrl ?? null,
     }),
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  openArtifactOutputFolder: (params: {
+    projectId: string
+    environmentId: string
+    artifactId?: string | null
+  }) =>
+    invoke<string>('open_artifact_output_folder', {
+      projectId: params.projectId,
+      environmentId: params.environmentId,
+      artifactId: params.artifactId ?? null,
+    }),
+  compareArtifactWithRemote: (environmentId: string, artifactId: string) =>
+    invoke<RemoteDiffResult>('compare_artifact_with_remote', {
+      environmentId,
+      artifactId,
+    }),
   onUpdateProgress: (cb: (event: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>('update-progress', (e) => cb(e.payload)),
 }

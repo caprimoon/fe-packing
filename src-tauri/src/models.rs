@@ -138,11 +138,29 @@ pub struct SaveServerInput {
     pub remark: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteDirState {
     pub exists: bool,
     pub has_index_html: bool,
     pub release: Option<ReleaseMetadata>,
+    #[serde(default)]
+    pub index_html_sha256: Option<String>,
+    #[serde(default)]
+    pub index_html_mtime: Option<String>,
+    #[serde(default)]
+    pub file_count: Option<usize>,
+    #[serde(default)]
+    pub detected_commit_sha: Option<String>,
+    #[serde(default)]
+    pub detected_branch: Option<String>,
+    #[serde(default)]
+    pub metadata_tampered: bool,
+    #[serde(default)]
+    pub matched_artifact_id: Option<String>,
+    #[serde(default)]
+    pub matched_commit_short_sha: Option<String>,
+    #[serde(default)]
+    pub matched_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +177,10 @@ pub struct ReleaseMetadata {
     pub archive_sha256: String,
     pub deployed_at: String,
     pub operator: String,
+    #[serde(default)]
+    pub index_html_sha256: Option<String>,
+    #[serde(default)]
+    pub file_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +195,19 @@ pub struct RemoteInspectResult {
     pub previous: RemoteDirState,
     pub health_http_ok: Option<bool>,
     pub health_http_status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDiffResult {
+    pub identical: bool,
+    pub index_html_matched: bool,
+    pub local_file_count: usize,
+    pub remote_file_count: usize,
+    pub local_index_sha256: Option<String>,
+    pub remote_index_sha256: Option<String>,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -99,6 +99,8 @@ pub fn run() {
             commands::check_for_updates,
             commands::download_and_install_update,
             commands::open_external_url,
+            commands::open_artifact_output_folder,
+            commands::compare_artifact_with_remote,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FE Packing");

@@ -23,6 +23,7 @@ import type {
   BranchInfo,
   EnvironmentRecord,
   ProjectRecord,
+  RemoteDiffResult,
   ServerProfile,
   TaskLogEvent,
   TaskRecord,
@@ -47,6 +48,7 @@ const branchFetchError = ref<string | null>(null)
 const refreshingBranches = ref(false)
 const pullingBranch = ref(false)
 const inspectingRemote = ref(false)
+const comparingDiff = ref(false)
 const taskRunning = ref(false)
 const activeTaskType = ref<'build' | 'deploy' | 'rollback' | null>(null)
 
@@ -70,6 +72,9 @@ const deployConfirmOpen = ref(false)
 const deployConfirmMode = ref<'deploy' | 'rollback'>('deploy')
 const pendingDeployArtifact = ref<ArtifactRecord | null>(null)
 const syncConfirmOpen = ref(false)
+const diffDialogOpen = ref(false)
+const diffResult = ref<RemoteDiffResult | null>(null)
+const diffArtifactLabel = ref('')
 
 // TOFU Host Fingerprint trust prompt
 const trustPromptOpen = ref(false)
@@ -496,6 +501,40 @@ async function handleInspectRemote() {
   }
 }
 
+async function handleOpenOutputDir(artifactId: string | null) {
+  if (!selectedProject.value || !selectedEnvironment.value) return
+  toastError.value = null
+  try {
+    const openedPath = await api.openArtifactOutputFolder({
+      projectId: selectedProject.value.id,
+      environmentId: selectedEnvironment.value.id,
+      artifactId,
+    })
+    showSuccessToast(`已打开目录：${openedPath}`, 3000)
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleCompareRemoteDiff(art: ArtifactRecord) {
+  if (!selectedEnvironment.value) return
+  comparingDiff.value = true
+  toastError.value = null
+  try {
+    const res = await api.compareArtifactWithRemote(selectedEnvironment.value.id, art.id)
+    diffResult.value = res
+    diffArtifactLabel.value = `${art.branch} @ ${art.commit_short_sha}`
+    diffDialogOpen.value = true
+  } catch (err) {
+    const s = String(err)
+    if (!maybeHandleFingerprintError(s, () => handleCompareRemoteDiff(art))) {
+      toastError.value = s
+    }
+  } finally {
+    comparingDiff.value = false
+  }
+}
+
 function requestDeploy(art: ArtifactRecord) {
   pendingDeployArtifact.value = art
   deployConfirmMode.value = 'deploy'
@@ -703,6 +742,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         :busy="taskRunning"
         :active-task-type="activeTaskType"
         :inspecting-remote="inspectingRemote"
+        :comparing-diff="comparingDiff"
         :logs="logs"
         :active-task-label="activeTaskLabel"
         :last-task-status="lastTaskStatus"
@@ -718,6 +758,8 @@ async function handleViewTaskLog(task: TaskRecord) {
         @edit-env="openEditEnv"
         @view-task-log="handleViewTaskLog"
         @clear-logs="logs = []"
+        @open-output-dir="handleOpenOutputDir"
+        @compare-remote-diff="handleCompareRemoteDiff"
       />
     </div>
 
@@ -843,6 +885,81 @@ async function handleViewTaskLog(task: TaskRecord) {
       <template #footer>
         <Button variant="outline" @click="syncConfirmOpen = false">取消</Button>
         <Button variant="default" @click="executeSyncBranch">确认拉取并推送</Button>
+      </template>
+    </Dialog>
+
+    <!-- Remote File Diff Dialog -->
+    <Dialog
+      v-model:open="diffDialogOpen"
+      title="待部署产物与线上目录文件差异"
+      :description="`比对本地归档产物 (${diffArtifactLabel}) 与远端正式目录的实时 SHA256 指纹`"
+      max-width-class="max-w-2xl"
+    >
+      <div v-if="diffResult" class="space-y-3 text-xs">
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5"
+          :class="
+            diffResult.identical
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-amber-200 bg-amber-50 text-amber-900'
+          "
+        >
+          <div class="flex items-center gap-2 font-medium">
+            <CheckCircle2 v-if="diffResult.identical" class="h-4 w-4 text-emerald-600 shrink-0" />
+            <AlertTriangle v-else class="h-4 w-4 text-amber-600 shrink-0" />
+            <span>
+              {{
+                diffResult.identical
+                  ? '线上目录与当前产物 100% 一致（0 个差异文件）'
+                  : `发现差异：新增 ${diffResult.added.length} · 修改 ${diffResult.modified.length} · 线上多余 ${diffResult.removed.length}`
+              }}
+            </span>
+          </div>
+          <span class="font-mono text-[11px]">
+            本地 {{ diffResult.local_file_count }} 文件 / 线上 {{ diffResult.remote_file_count }} 文件
+          </span>
+        </div>
+
+        <div class="rounded-md border border-border bg-muted/30 p-2.5 font-mono text-[11px] space-y-1">
+          <div>
+            本地 index.html: {{ diffResult.local_index_sha256 ? diffResult.local_index_sha256.slice(0, 16) : '-' }}
+          </div>
+          <div>
+            线上 index.html: {{ diffResult.remote_index_sha256 ? diffResult.remote_index_sha256.slice(0, 16) : '不存在' }}
+            <span
+              class="ml-2 font-sans font-medium"
+              :class="diffResult.index_html_matched ? 'text-emerald-700' : 'text-amber-700'"
+            >
+              ({{ diffResult.index_html_matched ? '一致' : '不一致' }})
+            </span>
+          </div>
+        </div>
+
+        <div v-if="!diffResult.identical" class="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+          <div v-if="diffResult.modified.length > 0" class="space-y-1">
+            <div class="font-semibold text-amber-800">内容变更文件 ({{ diffResult.modified.length }})</div>
+            <div class="rounded border border-border bg-card p-2 font-mono text-[11px] space-y-0.5 text-amber-800">
+              <div v-for="f in diffResult.modified" :key="`m-${f}`">~ {{ f }}</div>
+            </div>
+          </div>
+
+          <div v-if="diffResult.added.length > 0" class="space-y-1">
+            <div class="font-semibold text-emerald-800">本地新增文件 ({{ diffResult.added.length }})</div>
+            <div class="rounded border border-border bg-card p-2 font-mono text-[11px] space-y-0.5 text-emerald-700">
+              <div v-for="f in diffResult.added" :key="`a-${f}`">+ {{ f }}</div>
+            </div>
+          </div>
+
+          <div v-if="diffResult.removed.length > 0" class="space-y-1">
+            <div class="font-semibold text-red-700">线上多余 / 将被移除文件 ({{ diffResult.removed.length }})</div>
+            <div class="rounded border border-border bg-card p-2 font-mono text-[11px] space-y-0.5 text-red-700">
+              <div v-for="f in diffResult.removed" :key="`r-${f}`">- {{ f }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <Button variant="outline" @click="diffDialogOpen = false">关闭</Button>
       </template>
     </Dialog>
 
