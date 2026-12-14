@@ -22,6 +22,7 @@ import type {
   SaveProjectWithEnvsInput,
   SaveServerInput,
   ServerProfile,
+  SingleWorktreeCleanupResult,
   StorageCleanupResult,
   StorageStats,
   TaskLogEvent,
@@ -226,4 +227,6 @@ export const api = {
     }),
   deleteArtifactItem: (artifactId: string) =>
     invoke<void>('delete_artifact_item', { artifactId }),
+  deleteWorktreeItem: (dirName: string) =>
+    invoke<SingleWorktreeCleanupResult>('delete_worktree_item', { dirName }),
 }

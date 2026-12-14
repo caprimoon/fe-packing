@@ -243,6 +243,12 @@ pub fn resolve_commit_meta(repo_path: &Path, commit_or_ref: &str) -> AppResult<B
     })
 }
 
+pub fn prune_worktrees(repo_path: &Path) {
+    if repo_path.is_dir() && is_git_repo(repo_path) {
+        let _ = run_git(repo_path, &["worktree", "prune"]);
+    }
+}
+
 pub fn prepare_isolated_worktree(
     repo_path: &Path,
     project_id: &str,

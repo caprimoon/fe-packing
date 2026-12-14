@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { FolderOpen, GitBranch, Layers, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { FolderOpen, GitBranch, HardDrive, Layers, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
@@ -19,6 +19,7 @@ const emit = defineEmits<{
   (e: 'edit-env', env: EnvironmentRecord): void
   (e: 'rescan-project', project: ProjectRecord): void
   (e: 'rebind-project', project: ProjectRecord): void
+  (e: 'clean-project-worktree', project: ProjectRecord): void
   (e: 'delete-project', project: ProjectRecord): void
 }>()
 
@@ -80,9 +81,21 @@ function serverName(serverId: string | null): string {
     </div>
 
     <div v-if="project" class="border-b border-border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
-      <div class="flex items-center justify-between">
-        <span>包管理器</span>
-        <Badge variant="outline" class="font-mono uppercase">{{ project.package_manager }}</Badge>
+      <div class="flex items-center justify-between gap-1.5">
+        <div class="flex items-center gap-1.5">
+          <span>包管理器</span>
+          <Badge variant="outline" class="font-mono uppercase">{{ project.package_manager }}</Badge>
+        </div>
+        <button
+          v-if="!projectUnbound"
+          type="button"
+          class="inline-flex items-center gap-1 rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground hover:border-amber-300 hover:bg-amber-50 hover:text-amber-800 transition-colors cursor-pointer"
+          title="仅清理当前项目的 Worktree 与 node_modules 缓存（解决依赖安装失败等问题）"
+          @click="emit('clean-project-worktree', project)"
+        >
+          <HardDrive class="h-2.5 w-2.5" />
+          <span>清 Worktree</span>
+        </button>
       </div>
     </div>
 

@@ -587,6 +587,20 @@ pub struct UpdateProgressEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeCacheEntry {
+    pub dir_name: String,
+    pub project_id: Option<String>,
+    pub project_name: String,
+    pub package_manager: Option<String>,
+    pub path: String,
+    pub bytes: u64,
+    pub file_count: usize,
+    pub has_node_modules: bool,
+    pub is_orphan: bool,
+    pub is_busy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageStats {
     pub data_dir: String,
     pub artifacts_bytes: u64,
@@ -599,6 +613,8 @@ pub struct StorageStats {
     pub updates_count: usize,
     pub artifact_retention_count: u32,
     pub task_log_retention_count: u32,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeCacheEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,5 +623,13 @@ pub struct StorageCleanupResult {
     pub logs_removed: usize,
     pub updates_removed: usize,
     pub worktrees_removed: usize,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleWorktreeCleanupResult {
+    pub dir_name: String,
+    pub project_name: String,
+    pub removed: bool,
     pub freed_bytes: u64,
 }

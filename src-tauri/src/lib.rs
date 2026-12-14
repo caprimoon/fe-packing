@@ -134,6 +134,7 @@ pub fn run() {
             commands::save_storage_settings,
             commands::run_storage_cleanup,
             commands::delete_artifact_item,
+            commands::delete_worktree_item,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FE Packing");

@@ -18,7 +18,7 @@ import QuickSearchDialog from '@/components/QuickSearchDialog.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Button from '@/components/ui/Button.vue'
 import { api } from '@/lib/api'
-import { isUnboundRepoPath } from '@/lib/utils'
+import { formatBytes, isUnboundRepoPath } from '@/lib/utils'
 import type {
   AppSettings,
   AppVersionInfo,
@@ -95,7 +95,7 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.3')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.4')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -502,6 +502,21 @@ async function handleAutoBindProjects() {
   }
 }
 
+async function handleCleanProjectWorktree(proj: ProjectRecord) {
+  toastError.value = null
+  try {
+    const res = await api.deleteWorktreeItem(proj.id)
+    showSuccessToast(
+      res.removed
+        ? `已清理「${res.project_name}」的 Worktree 缓存，释放 ${formatBytes(res.freed_bytes)}（下次构建将重新安装依赖）`
+        : `项目「${res.project_name}」当前暂无 Worktree 缓存`,
+      3800,
+    )
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
 async function handleTogglePinProject(proj: ProjectRecord) {
   const nextPinned = !proj.pinned
   try {
@@ -866,6 +881,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @edit-env="openEditEnv"
         @rescan-project="openRescanProject"
         @rebind-project="handleRebindProject"
+        @clean-project-worktree="handleCleanProjectWorktree"
         @delete-project="handleDeleteProject"
       />
 

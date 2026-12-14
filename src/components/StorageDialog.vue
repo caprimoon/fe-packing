@@ -14,9 +14,10 @@ import {
 import Dialog from '@/components/ui/Dialog.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
+import Badge from '@/components/ui/Badge.vue'
 import { api } from '@/lib/api'
 import { formatBytes } from '@/lib/utils'
-import type { AppSettings, StorageStats } from '@/types/ipc'
+import type { AppSettings, StorageStats, WorktreeCacheEntry } from '@/types/ipc'
 
 const open = defineModel<boolean>('open', { required: true })
 
@@ -28,6 +29,7 @@ const emit = defineEmits<{
 const stats = ref<StorageStats | null>(null)
 const loading = ref(false)
 const busy = ref(false)
+const deletingDirName = ref<string | null>(null)
 const errorMsg = ref<string | null>(null)
 const successMsg = ref<string | null>(null)
 
@@ -112,6 +114,24 @@ async function handleCleanWorktrees() {
     busy.value = false
   }
 }
+
+async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
+  deletingDirName.value = entry.dir_name
+  errorMsg.value = null
+  successMsg.value = null
+  try {
+    const res = await api.deleteWorktreeItem(entry.dir_name)
+    await refreshStats()
+    emit('cleaned')
+    successMsg.value = res.removed
+      ? `已清理项目「${res.project_name}」的 Worktree 缓存，释放 ${formatBytes(res.freed_bytes)}（下次构建将重新创建并安装依赖）`
+      : `项目「${res.project_name}」当前已无 Worktree 缓存`
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    deletingDirName.value = null
+  }
+}
 </script>
 
 <template>
@@ -119,7 +139,7 @@ async function handleCleanWorktrees() {
     v-model:open="open"
     title="存储空间与清理策略"
     description="控制构建产物与任务日志的自动保留上限，在线更新缓存会在启动及自更新后自动清理"
-    max-width-class="max-w-xl"
+    max-width-class="max-w-2xl"
   >
     <div class="space-y-4 text-xs">
       <!-- Live Storage Stats Grid -->
@@ -188,6 +208,77 @@ async function handleCleanWorktrees() {
 
         <div v-if="stats" class="truncate font-mono text-[10px] text-muted-foreground" :title="stats.data_dir">
           数据根目录：{{ stats.data_dir }}
+        </div>
+      </div>
+
+      <!-- Per-project Worktree Cache List -->
+      <div class="rounded-lg border border-border bg-card p-3.5 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 font-semibold text-foreground">
+            <FolderGit2 class="h-3.5 w-3.5 text-amber-600" />
+            <span>项目 Worktree 缓存明细（{{ stats?.worktrees.length ?? 0 }}）</span>
+          </div>
+          <span class="text-[11px] text-muted-foreground">
+            npm/pnpm 依赖安装失败时，可仅清理单个出错项目，不影响其他项目缓存
+          </span>
+        </div>
+
+        <div
+          v-if="(stats?.worktrees.length ?? 0) === 0"
+          class="rounded border border-dashed border-border py-4 text-center text-[11px] text-muted-foreground"
+        >
+          当前暂无项目 Worktree 缓存
+        </div>
+
+        <div
+          v-else
+          class="max-h-48 overflow-y-auto divide-y divide-border rounded-md border border-border bg-background"
+        >
+          <div
+            v-for="wt in stats?.worktrees"
+            :key="wt.dir_name"
+            class="flex items-center justify-between gap-2 px-3 py-2"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="truncate font-semibold text-foreground" :title="wt.path">
+                  {{ wt.project_name }}
+                </span>
+                <Badge v-if="wt.package_manager" variant="outline" class="font-mono text-[10px] uppercase">
+                  {{ wt.package_manager }}
+                </Badge>
+                <Badge v-if="wt.has_node_modules" variant="default" class="text-[10px]">
+                  含 node_modules
+                </Badge>
+                <Badge v-if="wt.is_orphan" variant="warning" class="text-[10px]">
+                  已移除项目残留
+                </Badge>
+                <Badge v-if="wt.is_busy" variant="warning" class="text-[10px]">
+                  任务执行中
+                </Badge>
+              </div>
+              <div class="truncate font-mono text-[10px] text-muted-foreground" :title="wt.path">
+                {{ formatBytes(wt.bytes) }} · {{ wt.file_count }} 文件 · {{ wt.path }}
+              </div>
+            </div>
+
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 shrink-0 px-2.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+              :disabled="busy || wt.is_busy || deletingDirName !== null"
+              :title="
+                wt.is_busy
+                  ? '该项目正在执行构建/部署任务，暂不可清理'
+                  : `清理 ${wt.project_name} 的 Worktree 目录`
+              "
+              @click="handleDeleteSingleWorktree(wt)"
+            >
+              <Loader2 v-if="deletingDirName === wt.dir_name" class="h-3 w-3 animate-spin" />
+              <Trash2 v-else class="h-3 w-3" />
+              <span>{{ deletingDirName === wt.dir_name ? '清理中...' : '清理' }}</span>
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -276,12 +367,12 @@ async function handleCleanWorktrees() {
           <Button
             variant="outline"
             size="sm"
-            :disabled="busy"
-            title="清理空闲项目的 git worktree 与 node_modules 缓存（下次构建会自动重新拉取安装）"
+            :disabled="busy || deletingDirName !== null || (stats?.worktrees_count ?? 0) === 0"
+            title="清理所有空闲项目的 git worktree 与 node_modules 缓存（下次构建会自动重新拉取安装）"
             @click="handleCleanWorktrees"
           >
             <HardDrive class="h-3.5 w-3.5" />
-            <span>清理 Worktree 缓存</span>
+            <span>清理全部空闲 Worktree</span>
           </Button>
         </div>
 

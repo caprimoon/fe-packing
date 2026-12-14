@@ -1,9 +1,10 @@
-use crate::db::Database;
-use crate::error::AppResult;
+use crate::db::{is_unbound_repo_path, Database};
+use crate::error::{AppError, AppResult};
+use crate::git_ops::prune_worktrees;
 use crate::locks::TaskLocks;
-use crate::models::StorageStats;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use crate::models::{ProjectRecord, SingleWorktreeCleanupResult, StorageStats, WorktreeCacheEntry};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 pub fn dir_stats(dir: &Path) -> (usize, u64) {
@@ -35,12 +36,34 @@ fn remove_file_and_measure(path: &Path) -> (usize, u64) {
     }
 }
 
+fn clear_readonly_recursive(dir: &Path) {
+    for entry in WalkDir::new(dir).contents_first(true).into_iter().filter_map(Result::ok) {
+        if let Ok(meta) = entry.metadata() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(entry.path(), perms);
+            }
+        }
+    }
+}
+
+fn force_remove_dir_all(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            clear_readonly_recursive(dir);
+            std::fs::remove_dir_all(dir)
+        }
+    }
+}
+
 fn remove_dir_and_measure(dir: &Path) -> (usize, u64) {
     if !dir.exists() {
         return (0, 0);
     }
     let (count, bytes) = dir_stats(dir);
-    if std::fs::remove_dir_all(dir).is_ok() {
+    if force_remove_dir_all(dir).is_ok() {
         (count, bytes)
     } else {
         (0, 0)
@@ -252,7 +275,9 @@ pub fn cleanup_worktrees(
     if !worktrees_dir.exists() {
         return Ok((0, 0));
     }
-    let project_ids: HashSet<String> = db.list_projects()?.into_iter().map(|p| p.id).collect();
+    let projects = db.list_projects()?;
+    let project_map: HashMap<String, ProjectRecord> =
+        projects.into_iter().map(|p| (p.id.clone(), p)).collect();
     let mut removed = 0usize;
     let mut freed = 0u64;
 
@@ -267,7 +292,8 @@ pub fn cleanup_worktrees(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_string();
-            let is_orphan = !project_ids.contains(&dir_name);
+            let proj_opt = project_map.get(&dir_name);
+            let is_orphan = proj_opt.is_none();
             let is_busy = locks.is_project_busy(&dir_name);
 
             if is_orphan || (remove_all_idle && !is_busy) {
@@ -275,11 +301,84 @@ pub fn cleanup_worktrees(
                 if c > 0 || !p.exists() {
                     removed += 1;
                     freed += b;
+                    if let Some(proj) = proj_opt {
+                        if !is_unbound_repo_path(&proj.repo_path) {
+                            prune_worktrees(Path::new(&proj.repo_path));
+                        }
+                    }
                 }
             }
         }
     }
     Ok((removed, freed))
+}
+
+pub fn delete_single_worktree(
+    db: &Database,
+    worktrees_dir: &Path,
+    locks: &TaskLocks,
+    dir_name: &str,
+) -> AppResult<SingleWorktreeCleanupResult> {
+    let trimmed = dir_name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("Worktree 目录名不能为空".into()));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(AppError::Validation(format!(
+                "非法的 Worktree 目录名: {trimmed}"
+            )));
+        }
+    }
+
+    if locks.is_project_busy(trimmed) {
+        return Err(AppError::Validation(
+            "该项目正在执行构建或部署任务，请等待任务完成后再清理 Worktree".into(),
+        ));
+    }
+
+    let proj_opt = db.get_project(trimmed).ok();
+    let project_name = proj_opt
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| format!("已移除项目 ({trimmed})"));
+
+    let target_dir = worktrees_dir.join(trimmed);
+    if !target_dir.exists() {
+        if let Some(ref proj) = proj_opt {
+            if !is_unbound_repo_path(&proj.repo_path) {
+                prune_worktrees(Path::new(&proj.repo_path));
+            }
+        }
+        return Ok(SingleWorktreeCleanupResult {
+            dir_name: trimmed.to_string(),
+            project_name,
+            removed: false,
+            freed_bytes: 0,
+        });
+    }
+
+    let (_, bytes) = dir_stats(&target_dir);
+    force_remove_dir_all(&target_dir).map_err(|e| {
+        AppError::Build(format!(
+            "清理项目 `{project_name}` 的 Worktree 失败（请确认没有终端或编辑器占用目录内文件）: {e}"
+        ))
+    })?;
+
+    if let Some(ref proj) = proj_opt {
+        if !is_unbound_repo_path(&proj.repo_path) {
+            prune_worktrees(Path::new(&proj.repo_path));
+        }
+    }
+
+    Ok(SingleWorktreeCleanupResult {
+        dir_name: trimmed.to_string(),
+        project_name,
+        removed: true,
+        freed_bytes: bytes,
+    })
 }
 
 pub fn cleanup_project_disk_data(db: &Database, worktrees_dir: &Path, project_id: &str) {
@@ -311,24 +410,66 @@ pub fn compute_storage_stats(
     artifacts_dir: &Path,
     worktrees_dir: &Path,
     logs_dir: &Path,
+    locks: &TaskLocks,
 ) -> AppResult<StorageStats> {
     let settings = db.get_app_settings()?;
     let (_, artifacts_bytes) = dir_stats(artifacts_dir);
+    let projects = db.list_projects()?;
     let mut artifacts_count = 0usize;
-    for proj in db.list_projects()? {
+    let mut project_map: HashMap<String, ProjectRecord> = HashMap::new();
+    for proj in projects {
         for env in db.list_environments(&proj.id)? {
             artifacts_count += db.list_all_artifacts_for_env(&env.id)?.len();
         }
+        project_map.insert(proj.id.clone(), proj);
     }
 
-    let (_, worktrees_bytes) = dir_stats(worktrees_dir);
-    let worktrees_count = if worktrees_dir.exists() {
-        std::fs::read_dir(worktrees_dir)
-            .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().is_dir()).count())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let mut worktrees = Vec::new();
+    let mut worktrees_bytes = 0u64;
+    if worktrees_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(worktrees_dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let dir_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (file_count, bytes) = dir_stats(&p);
+                worktrees_bytes += bytes;
+
+                let proj_opt = project_map.get(&dir_name);
+                let is_orphan = proj_opt.is_none();
+                let project_name = proj_opt
+                    .map(|pr| pr.name.clone())
+                    .unwrap_or_else(|| format!("已移除项目 ({dir_name})"));
+                let package_manager = proj_opt.map(|pr| pr.package_manager.clone());
+                let project_id = proj_opt.map(|pr| pr.id.clone());
+
+                worktrees.push(WorktreeCacheEntry {
+                    dir_name: dir_name.clone(),
+                    project_id,
+                    project_name,
+                    package_manager,
+                    path: p.to_string_lossy().to_string(),
+                    bytes,
+                    file_count,
+                    has_node_modules: p.join("node_modules").exists(),
+                    is_orphan,
+                    is_busy: locks.is_project_busy(&dir_name),
+                });
+            }
+        }
+    }
+    worktrees.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.project_name.cmp(&b.project_name))
+    });
+    let worktrees_count = worktrees.len();
 
     let (logs_file_count, logs_bytes) = dir_stats(logs_dir);
     let task_rows = db.list_all_tasks_desc()?.len();
@@ -349,6 +490,7 @@ pub fn compute_storage_stats(
         updates_count,
         artifact_retention_count: settings.artifact_retention_count,
         task_log_retention_count: settings.task_log_retention_count,
+        worktrees,
     })
 }
 
@@ -574,5 +716,91 @@ mod tests {
         assert_eq!(count, 2);
         assert!(bytes >= 512);
         assert_eq!(dir_stats(&updates_dir), (0, 0));
+    }
+
+    #[test]
+    fn compute_storage_stats_lists_worktrees_and_deletes_single_item() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path();
+        let artifacts_dir = data_dir.join("artifacts");
+        let worktrees_dir = data_dir.join("worktrees");
+        let logs_dir = data_dir.join("logs");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::create_dir_all(&worktrees_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let db = Database::open(&data_dir.join("test.db")).unwrap();
+        let make_proj = |name: &str, repo: &str| {
+            db.save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: name.into(),
+                repo_path: repo.into(),
+                remote_name: "origin".into(),
+                package_manager: "npm".into(),
+                detected_package_manager: "npm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![],
+            })
+            .unwrap()
+        };
+        let proj_a = make_proj("app-alpha", r"D:\repos\app-alpha");
+        let proj_b = make_proj("app-beta", r"D:\repos\app-beta");
+
+        let wt_a = worktrees_dir.join(&proj_a.id);
+        std::fs::create_dir_all(wt_a.join("node_modules").join("pkg")).unwrap();
+        std::fs::write(wt_a.join("node_modules").join("pkg").join("index.js"), vec![b'x'; 256]).unwrap();
+
+        let wt_b = worktrees_dir.join(&proj_b.id);
+        std::fs::create_dir_all(&wt_b).unwrap();
+        std::fs::write(wt_b.join("package.json"), b"{}").unwrap();
+
+        let wt_orphan = worktrees_dir.join("orphan-proj");
+        std::fs::create_dir_all(&wt_orphan).unwrap();
+        std::fs::write(wt_orphan.join("junk.txt"), b"123").unwrap();
+
+        let locks = TaskLocks::default();
+        let stats = compute_storage_stats(
+            &db,
+            data_dir,
+            &artifacts_dir,
+            &worktrees_dir,
+            &logs_dir,
+            &locks,
+        )
+        .unwrap();
+        assert_eq!(stats.worktrees_count, 3);
+        assert_eq!(stats.worktrees.len(), 3);
+        let alpha_entry = stats
+            .worktrees
+            .iter()
+            .find(|w| w.dir_name == proj_a.id)
+            .unwrap();
+        assert_eq!(alpha_entry.project_name, "app-alpha");
+        assert!(alpha_entry.has_node_modules);
+        assert!(!alpha_entry.is_orphan);
+
+        let orphan_entry = stats
+            .worktrees
+            .iter()
+            .find(|w| w.dir_name == "orphan-proj")
+            .unwrap();
+        assert!(orphan_entry.is_orphan);
+
+        // Reject path traversal
+        assert!(delete_single_worktree(&db, &worktrees_dir, &locks, "../evil").is_err());
+
+        // Block when project is busy
+        let guard = locks.acquire(&proj_b.id, "env-b").unwrap();
+        assert!(delete_single_worktree(&db, &worktrees_dir, &locks, &proj_b.id).is_err());
+        drop(guard);
+
+        // Delete only proj_a worktree
+        let res = delete_single_worktree(&db, &worktrees_dir, &locks, &proj_a.id).unwrap();
+        assert!(res.removed);
+        assert!(res.freed_bytes >= 256);
+        assert!(!wt_a.exists());
+        assert!(wt_b.exists());
+        assert!(wt_orphan.exists());
     }
 }

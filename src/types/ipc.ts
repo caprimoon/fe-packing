@@ -434,6 +434,19 @@ export interface WecomNotifyResult {
   message: string
 }
 
+export interface WorktreeCacheEntry {
+  dir_name: string
+  project_id: string | null
+  project_name: string
+  package_manager: string | null
+  path: string
+  bytes: number
+  file_count: number
+  has_node_modules: boolean
+  is_orphan: boolean
+  is_busy: boolean
+}
+
 export interface StorageStats {
   data_dir: string
   artifacts_bytes: number
@@ -446,6 +459,7 @@ export interface StorageStats {
   updates_count: number
   artifact_retention_count: number
   task_log_retention_count: number
+  worktrees: WorktreeCacheEntry[]
 }
 
 export interface StorageCleanupResult {
@@ -453,5 +467,12 @@ export interface StorageCleanupResult {
   logs_removed: number
   updates_removed: number
   worktrees_removed: number
+  freed_bytes: number
+}
+
+export interface SingleWorktreeCleanupResult {
+  dir_name: string
+  project_name: string
+  removed: boolean
   freed_bytes: number
 }

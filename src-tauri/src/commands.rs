@@ -12,8 +12,8 @@ use crate::models::{
     BranchInfo, BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord,
     ImportSummary, NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteDiffResult,
     RemoteInspectResult, SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput,
-    ServerProfile, StorageCleanupResult, StorageStats, TaskLogEvent, TaskRecord,
-    UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
+    ServerProfile, SingleWorktreeCleanupResult, StorageCleanupResult, StorageStats, TaskLogEvent,
+    TaskRecord, UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
     WecomNotifyResult, WecomTestResult,
 };
 use crate::notify::{
@@ -24,7 +24,7 @@ use crate::scanner::{scan_project_dir, scan_projects_batch};
 use crate::storage::{
     cleanup_project_disk_data, cleanup_updates_cache, cleanup_worktrees,
     clear_finished_task_logs, compute_storage_stats, delete_single_artifact,
-    prune_all_artifacts, prune_task_logs,
+    delete_single_worktree, prune_all_artifacts, prune_task_logs,
 };
 use crate::updater::{
     current_exe_path_string, current_version, detect_install_mode, download_and_apply_update,
@@ -1098,12 +1098,20 @@ pub async fn compare_artifact_with_remote(
 #[tauri::command]
 pub async fn get_storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats> {
     let db = Arc::clone(&state.db);
+    let locks = state.locks.clone();
     let data_dir = state.data_dir.clone();
     let artifacts_dir = state.artifacts_dir.clone();
     let worktrees_dir = state.worktrees_dir.clone();
     let logs_dir = state.logs_dir.clone();
     tokio::task::spawn_blocking(move || {
-        compute_storage_stats(&db, &data_dir, &artifacts_dir, &worktrees_dir, &logs_dir)
+        compute_storage_stats(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &worktrees_dir,
+            &logs_dir,
+            &locks,
+        )
     })
     .await
     .map_err(|e| AppError::Io(std::io::Error::other(format!("统计存储空间异常: {e}"))))?
@@ -1184,4 +1192,19 @@ pub async fn run_storage_cleanup(
 pub fn delete_artifact_item(state: State<'_, AppState>, artifact_id: String) -> AppResult<()> {
     delete_single_artifact(&state.db, &artifact_id)?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_worktree_item(
+    state: State<'_, AppState>,
+    dir_name: String,
+) -> AppResult<SingleWorktreeCleanupResult> {
+    let db = Arc::clone(&state.db);
+    let worktrees_dir = state.worktrees_dir.clone();
+    let locks = state.locks.clone();
+    tokio::task::spawn_blocking(move || {
+        delete_single_worktree(&db, &worktrees_dir, &locks, &dir_name)
+    })
+    .await
+    .map_err(|e| AppError::Build(format!("清理 Worktree 线程异常: {e}")))?
 }
