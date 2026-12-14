@@ -1003,6 +1003,7 @@ pub async fn download_and_install_update(
 
     let installed_name = download_and_apply_update(
         &data_dir,
+        &settings.github_repo,
         &asset_name,
         &download_url,
         checksum_url.as_deref(),
@@ -1029,64 +1030,71 @@ pub fn open_external_url(url: String) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn open_artifact_output_folder(
+pub async fn open_artifact_output_folder(
     state: State<'_, AppState>,
     project_id: String,
     environment_id: String,
     artifact_id: Option<String>,
 ) -> AppResult<String> {
-    let env = state.db.get_environment(&environment_id)?;
-    let target_dir = if let Some(aid) = artifact_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let art = state.db.get_artifact(aid)?;
-        let archive_path = PathBuf::from(&art.archive_path);
-        if !archive_path.exists() {
-            return Err(AppError::NotFound(format!(
-                "产物压缩包不存在: {}",
-                archive_path.display()
-            )));
-        }
-        let archive_parent = archive_path
-            .parent()
-            .ok_or_else(|| AppError::NotFound("无法解析产物归档目录".into()))?;
-        let out_folder_name = PathBuf::from(&env.out_dir)
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("dist"));
-        let unpacked_dir = archive_parent.join(out_folder_name);
-        if !unpacked_dir.join("index.html").exists() {
-            std::fs::create_dir_all(&unpacked_dir)?;
-            unpack_tar_gz_to_dir(&archive_path, &unpacked_dir)?;
-        }
-        unpacked_dir
-    } else {
-        let project = state.db.get_project(&project_id)?;
-        if is_unbound_repo_path(&project.repo_path) {
-            return Err(AppError::Validation(
-                "该项目尚未绑定本机源码目录，请先点击「绑定本地目录」选择对应的前端仓库".into(),
-            ));
-        }
-        let repo_root = PathBuf::from(&project.repo_path);
-        let repo_out = repo_root.join(&env.out_dir);
-        if repo_out.exists() && repo_out.is_dir() {
-            repo_out
-        } else if repo_root.exists() && repo_root.is_dir() {
-            repo_root
-        } else {
-            return Err(AppError::NotFound(format!(
-                "项目本地目录不存在: {}",
-                repo_root.display()
-            )));
-        }
-    };
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let env = db.get_environment(&environment_id)?;
+        let target_dir =
+            if let Some(aid) = artifact_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let art = db.get_artifact(aid)?;
+                let archive_path = PathBuf::from(&art.archive_path);
+                if !archive_path.exists() {
+                    return Err(AppError::NotFound(format!(
+                        "产物压缩包不存在: {}",
+                        archive_path.display()
+                    )));
+                }
+                let archive_parent = archive_path
+                    .parent()
+                    .ok_or_else(|| AppError::NotFound("无法解析产物归档目录".into()))?;
+                let out_folder_name = PathBuf::from(&env.out_dir)
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| std::ffi::OsString::from("dist"));
+                let unpacked_dir = archive_parent.join(out_folder_name);
+                if !unpacked_dir.join("index.html").exists() {
+                    std::fs::create_dir_all(&unpacked_dir)?;
+                    unpack_tar_gz_to_dir(&archive_path, &unpacked_dir)?;
+                }
+                unpacked_dir
+            } else {
+                let project = db.get_project(&project_id)?;
+                if is_unbound_repo_path(&project.repo_path) {
+                    return Err(AppError::Validation(
+                        "该项目尚未绑定本机源码目录，请先点击「绑定本地目录」选择对应的前端仓库"
+                            .into(),
+                    ));
+                }
+                let repo_root = PathBuf::from(&project.repo_path);
+                let repo_out = repo_root.join(&env.out_dir);
+                if repo_out.exists() && repo_out.is_dir() {
+                    repo_out
+                } else if repo_root.exists() && repo_root.is_dir() {
+                    repo_root
+                } else {
+                    return Err(AppError::NotFound(format!(
+                        "项目本地目录不存在: {}",
+                        repo_root.display()
+                    )));
+                }
+            };
 
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer.exe")
-            .arg(&target_dir)
-            .spawn()
-            .map_err(|e| AppError::Io(e))?;
-    }
-    Ok(target_dir.to_string_lossy().to_string())
+        #[cfg(windows)]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&target_dir)
+                .spawn()
+                .map_err(AppError::Io)?;
+        }
+        Ok(target_dir.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("打开产物目录线程异常: {e}"))))?
 }
 
 #[tauri::command]
@@ -1128,10 +1136,13 @@ pub fn save_storage_settings(
     state: State<'_, AppState>,
     artifact_retention_count: u32,
     task_log_retention_count: u32,
+    build_node_memory_mb: Option<u32>,
 ) -> AppResult<AppSettings> {
-    state
-        .db
-        .save_storage_settings(artifact_retention_count, task_log_retention_count)
+    state.db.save_storage_settings(
+        artifact_retention_count,
+        task_log_retention_count,
+        build_node_memory_mb,
+    )
 }
 
 #[tauri::command]

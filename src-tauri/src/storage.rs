@@ -398,9 +398,12 @@ pub fn cleanup_project_disk_data(db: &Database, worktrees_dir: &Path, project_id
             }
         }
     }
-    let wt_dir = worktrees_dir.join(project_id);
-    if wt_dir.exists() {
-        let _ = remove_dir_and_measure(&wt_dir);
+    let mut comps = Path::new(project_id.trim()).components();
+    if matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
+        let wt_dir = worktrees_dir.join(project_id.trim());
+        if wt_dir.exists() {
+            let _ = remove_dir_and_measure(&wt_dir);
+        }
     }
 }
 
@@ -490,6 +493,7 @@ pub fn compute_storage_stats(
         updates_count,
         artifact_retention_count: settings.artifact_retention_count,
         task_log_retention_count: settings.task_log_retention_count,
+        build_node_memory_mb: settings.build_node_memory_mb,
         worktrees,
     })
 }

@@ -767,12 +767,22 @@ pub fn execute_deploy_transaction(
     transport.verify_staging_dir(&paths.staging, expected_idx_sha, manifest.file_count)?;
 
     sink.log("system", "步骤 4/6: 轮换目录（保留上一版本为 -bak）...");
-    if prev_before.exists {
+    // Safety (S4): Only delete old -bak when current exists to replace it.
+    // If current is missing (e.g. a prior deploy crashed mid-rotation), keep -bak intact as the sole fallback copy.
+    if prev_before.exists && current_before.exists {
         sink.log(
             "system",
             &format!("清理旧的回滚版本 `{}`...", paths.previous),
         );
         transport.remove_dir(&paths.previous)?;
+    } else if prev_before.exists && !current_before.exists {
+        sink.log(
+            "system",
+            &format!(
+                "检测到当前正式目录不存在，保留现有回滚目录 `{}` 不做删除",
+                paths.previous
+            ),
+        );
     }
 
     let mut moved_current_to_prev = false;
@@ -791,8 +801,23 @@ pub fn execute_deploy_transaction(
     );
     if let Err(e) = transport.rename_dir(&paths.staging, &paths.current) {
         if moved_current_to_prev {
-            sink.log("stderr", "切换失败，正在尽力将 -bak 恢复回正式目录...");
-            let _ = transport.rename_dir(&paths.previous, &paths.current);
+            sink.log("stderr", "切换失败，正在将 -bak 恢复回正式目录...");
+            match transport.rename_dir(&paths.previous, &paths.current) {
+                Ok(()) => sink.log("system", "已成功将 -bak 恢复回正式目录"),
+                Err(restore_err) => {
+                    sink.log(
+                        "stderr",
+                        &format!(
+                            "【严重告警】自动恢复旧版失败，正式目录 `{}` 可能处于缺失状态，请立即登录服务器人工介入！恢复错误: {restore_err}",
+                            paths.current
+                        ),
+                    );
+                    return Err(AppError::Deploy(format!(
+                        "切换新版本失败 ({e})，且自动恢复旧版也失败 ({restore_err})，请立即登录服务器检查正式目录 `{}`！",
+                        paths.current
+                    )));
+                }
+            }
         }
         return Err(e);
     }
@@ -818,12 +843,38 @@ pub fn execute_deploy_transaction(
                 paths.current,
                 Utc::now().format("%Y%m%d%H%M%S")
             );
-            let _ = transport.rename_dir(&paths.current, &failed_dir);
-            let _ = transport.rename_dir(&paths.previous, &paths.current);
-            sink.log(
-                "system",
-                &format!("已恢复旧版，失败版本保留于 `{failed_dir}`"),
-            );
+            let move_bad = transport.rename_dir(&paths.current, &failed_dir);
+            let restore_old = if move_bad.is_ok() {
+                transport.rename_dir(&paths.previous, &paths.current)
+            } else {
+                Err(AppError::Deploy("未能移走异常的新版目录".into()))
+            };
+            match (move_bad, restore_old) {
+                (Ok(()), Ok(())) => {
+                    sink.log(
+                        "system",
+                        &format!("已成功恢复旧版，失败版本保留于 `{failed_dir}`"),
+                    );
+                }
+                (bad_res, restore_res) => {
+                    let detail = format!(
+                        "移走失败目录={:?}, 恢复旧版={:?}",
+                        bad_res.err().map(|e| e.to_string()),
+                        restore_res.err().map(|e| e.to_string())
+                    );
+                    sink.log(
+                        "stderr",
+                        &format!(
+                            "【严重告警】健康检查失败后的自动恢复未成功，正式目录 `{}` 可能缺失或停留在异常版本，请立即登录服务器人工检查！（{detail}）",
+                            paths.current
+                        ),
+                    );
+                    return Err(AppError::Deploy(format!(
+                        "部署后健康检查失败 ({reason})，且自动恢复旧版失败，请立即登录服务器检查 `{}`！（{detail}）",
+                        paths.current
+                    )));
+                }
+            }
         }
         return Err(AppError::Deploy(format!("部署后健康检查失败: {reason}")));
     }

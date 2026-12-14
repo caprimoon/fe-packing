@@ -62,6 +62,7 @@ const props = defineProps<{
   activeTaskLabel: string | null
   lastTaskStatus: string | null
   lastTaskExitCode: number | null
+  buildNodeMemoryMb?: number
 }>()
 
 const emit = defineEmits<{
@@ -81,6 +82,7 @@ const emit = defineEmits<{
   (e: 'delete-artifact', artifact: ArtifactRecord): void
   (e: 'rebind-project', project: ProjectRecord): void
   (e: 'auto-bind-projects'): void
+  (e: 'open-storage'): void
 }>()
 
 const activeTab = ref<'workspace' | 'history'>('workspace')
@@ -604,6 +606,21 @@ const canRollback = computed(() => {
                 >
                   <FolderOpen class="h-3 w-3" />
                   <span>{{ environment.out_dir }}/</span>
+                </button>
+              </div>
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="text-muted-foreground">Node 构建内存</span>
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 font-mono text-foreground hover:bg-secondary hover:text-primary transition-colors cursor-pointer"
+                  title="点击调整全局 Node 堆内存上限（解决大项目打包内存溢出）"
+                  @click="emit('open-storage')"
+                >
+                  {{
+                    buildNodeMemoryMb && buildNodeMemoryMb > 0
+                      ? `${buildNodeMemoryMb} MB (全局配置)`
+                      : '跟随系统 / 注册表'
+                  }}
                 </button>
               </div>
             </div>

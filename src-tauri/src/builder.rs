@@ -109,7 +109,7 @@ pub fn run_build_task<S: LogSink + 'static>(
     operator: &str,
     sink_factory: impl FnOnce(&str, &Path) -> AppResult<Arc<S>>,
 ) -> AppResult<(TaskRecord, ArtifactRecord)> {
-    let _guard = locks.acquire(project_id, environment_id)?;
+    let _guard = locks.acquire_project(project_id)?;
 
     let project = db.get_project(project_id)?;
     let env = db.get_environment(environment_id)?;
@@ -300,6 +300,37 @@ fn execute_build_steps<S: LogSink>(
         &format!("已核验脚本 `{script_name}` => `{script_cmd}`"),
     );
 
+    let configured_mem_mb = db
+        .get_app_settings()
+        .map(|s| s.build_node_memory_mb)
+        .unwrap_or(0);
+    let process_node_opts = std::env::var("NODE_OPTIONS").ok();
+    let registry_node_opts = if process_node_opts
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        read_windows_registry_node_options()
+    } else {
+        None
+    };
+    let (effective_node_opts, node_opts_source) = resolve_effective_node_options(
+        process_node_opts.as_deref(),
+        registry_node_opts.as_deref(),
+        configured_mem_mb,
+    );
+    match effective_node_opts.as_deref() {
+        Some(opts) => sink.log(
+            "system",
+            &format!("构建环境变量 NODE_OPTIONS={opts}（来源：{node_opts_source}）"),
+        ),
+        None => sink.log(
+            "system",
+            "构建环境变量 NODE_OPTIONS: 未设置（使用 Node.js 默认堆内存上限）",
+        ),
+    }
+
     // Strict dependency check: install only when node_modules is missing or lockfile hash changed
     let lockfile_name = if package_manager == "npm" {
         "package-lock.json"
@@ -338,8 +369,14 @@ fn execute_build_steps<S: LogSink>(
                 install_args.join(" ")
             ),
         );
-        let code = run_pkg_command(&wt_dir, package_manager, &install_args, sink)
-            .map_err(|e| (None, e))?;
+        let code = run_pkg_command(
+            &wt_dir,
+            package_manager,
+            &install_args,
+            effective_node_opts.as_deref(),
+            sink,
+        )
+        .map_err(|e| (None, e))?;
         if code != 0 {
             return Err((
                 Some(code),
@@ -356,8 +393,14 @@ fn execute_build_steps<S: LogSink>(
         "system",
         &format!("执行构建命令: {package_manager} run {script_name}"),
     );
-    let build_code = run_pkg_command(&wt_dir, package_manager, &["run", script_name], sink)
-        .map_err(|e| (None, e))?;
+    let build_code = run_pkg_command(
+        &wt_dir,
+        package_manager,
+        &["run", script_name],
+        effective_node_opts.as_deref(),
+        sink,
+    )
+    .map_err(|e| (None, e))?;
     if build_code != 0 {
         return Err((
             Some(build_code),
@@ -437,10 +480,113 @@ fn resolve_pkg_executable(pkg_mgr: &str) -> &'static str {
     }
 }
 
+#[cfg(windows)]
+fn read_registry_env_string(root: windows_sys::Win32::System::Registry::HKEY, subkey: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut bytes_len: u32 = 0;
+
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes_len,
+        )
+    };
+    if status != 0 || bytes_len < 2 {
+        return None;
+    }
+
+    let mut buf: Vec<u16> = vec![0; (bytes_len as usize).div_ceil(2)];
+    let status2 = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut bytes_len,
+        )
+    };
+    if status2 != 0 {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let val = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn read_windows_registry_node_options() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        if let Some(user_val) = read_registry_env_string(HKEY_CURRENT_USER, "Environment", "NODE_OPTIONS") {
+            return Some(user_val);
+        }
+        read_registry_env_string(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "NODE_OPTIONS",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn resolve_effective_node_options(
+    process_val: Option<&str>,
+    registry_val: Option<&str>,
+    configured_mb: u32,
+) -> (Option<String>, &'static str) {
+    let proc_clean = process_val.map(str::trim).filter(|s| !s.is_empty());
+    let reg_clean = registry_val.map(str::trim).filter(|s| !s.is_empty());
+
+    let (base, mut source) = match (proc_clean, reg_clean) {
+        (Some(p), _) => (Some(p.to_string()), "当前进程继承"),
+        (None, Some(r)) => (Some(r.to_string()), "Windows 注册表回读"),
+        (None, None) => (None, "默认"),
+    };
+
+    if configured_mb > 0 {
+        let mem_flag = format!("--max-old-space-size={configured_mb}");
+        let merged = match base {
+            Some(existing) => {
+                let mut tokens: Vec<String> = existing
+                    .split_whitespace()
+                    .filter(|t| !t.starts_with("--max-old-space-size="))
+                    .map(ToString::to_string)
+                    .collect();
+                tokens.push(mem_flag);
+                tokens.join(" ")
+            }
+            None => mem_flag,
+        };
+        source = "FE Packing 全局构建内存配置";
+        return (Some(merged), source);
+    }
+
+    (base, source)
+}
+
 fn run_pkg_command<S: LogSink>(
     cwd: &Path,
     pkg_mgr: &str,
     args: &[&str],
+    effective_node_options: Option<&str>,
     sink: &S,
 ) -> AppResult<i32> {
     let bin = resolve_pkg_executable(pkg_mgr);
@@ -449,6 +595,9 @@ fn run_pkg_command<S: LogSink>(
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(opts) = effective_node_options.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("NODE_OPTIONS", opts);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -782,5 +931,26 @@ mod tests {
             |_, _| Ok(VecSink::new()),
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn merges_and_overrides_node_options_memory_limit() {
+        let (v, src) = resolve_effective_node_options(Some(""), Some("--max-old-space-size=8192"), 0);
+        assert_eq!(v.as_deref(), Some("--max-old-space-size=8192"));
+        assert_eq!(src, "Windows 注册表回读");
+
+        let (v2, src2) = resolve_effective_node_options(
+            Some("--dns-result-order=ipv4first --max-old-space-size=4096"),
+            None,
+            12288,
+        );
+        assert_eq!(
+            v2.as_deref(),
+            Some("--dns-result-order=ipv4first --max-old-space-size=12288")
+        );
+        assert_eq!(src2, "FE Packing 全局构建内存配置");
+
+        let (v3, _) = resolve_effective_node_options(None, None, 0);
+        assert_eq!(v3, None);
     }
 }

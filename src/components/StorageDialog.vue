@@ -35,6 +35,7 @@ const successMsg = ref<string | null>(null)
 
 const artifactRetention = ref<number>(2)
 const taskLogRetention = ref<number>(50)
+const buildNodeMemoryMb = ref<number>(0)
 
 watch(open, async (val) => {
   if (!val) return
@@ -51,6 +52,7 @@ async function refreshStats() {
     stats.value = res
     artifactRetention.value = res.artifact_retention_count
     taskLogRetention.value = res.task_log_retention_count
+    buildNodeMemoryMb.value = res.build_node_memory_mb ?? 0
   } catch (err) {
     errorMsg.value = String(err)
   } finally {
@@ -65,7 +67,8 @@ async function handleSaveAndCleanup() {
   try {
     const artKeep = Math.max(0, Math.floor(Number(artifactRetention.value) || 0))
     const logKeep = Math.max(0, Math.floor(Number(taskLogRetention.value) || 0))
-    const saved = await api.saveStorageSettings(artKeep, logKeep)
+    const memMb = Math.max(0, Math.floor(Number(buildNodeMemoryMb.value) || 0))
+    const saved = await api.saveStorageSettings(artKeep, logKeep, memMb)
     emit('settings-saved', saved)
 
     const cleaned = await api.runStorageCleanup({
@@ -339,6 +342,53 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
         <p class="rounded bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
           提示：在线更新下载的安装包缓存会在便携版自替换完成后、以及软件每次启动时自动清除。
         </p>
+
+        <!-- Global Node Build Memory Limit -->
+        <div class="border-t border-border pt-3 space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="font-medium text-foreground">
+              全局 Node 构建堆内存上限（<code class="font-mono text-[11px]">--max-old-space-size</code>，单位 MB）
+            </label>
+            <span class="text-[10px] text-muted-foreground">
+              0 = 跟随系统（并自动回读 Windows 注册表 NODE_OPTIONS）
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Input
+              v-model.number="buildNodeMemoryMb"
+              type="number"
+              min="0"
+              max="65536"
+              step="1024"
+              class="w-36 font-mono"
+            />
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="opt in [
+                  { label: '跟随系统', val: 0 },
+                  { label: '4 GB (4096)', val: 4096 },
+                  { label: '8 GB (8192)', val: 8192 },
+                  { label: '12 GB (12288)', val: 12288 },
+                  { label: '16 GB (16384)', val: 16384 },
+                ]"
+                :key="`mem-${opt.val}`"
+                type="button"
+                class="rounded border px-2 py-1 text-[10px] cursor-pointer"
+                :class="
+                  buildNodeMemoryMb === opt.val
+                    ? 'border-primary bg-primary/10 text-primary font-medium'
+                    : 'border-border text-muted-foreground hover:bg-muted'
+                "
+                @click="buildNodeMemoryMb = opt.val"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+          <p class="text-[10px] text-muted-foreground">
+            大型 Vite / Vue 项目打包报 JavaScript heap out of memory (134) 时，推荐设为 8192 MB（无需改项目代码，对所有项目即时生效）。
+          </p>
+        </div>
       </div>
 
       <!-- Feedback Banners -->

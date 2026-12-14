@@ -345,6 +345,7 @@ export interface AppSettings {
   auto_check_updates: boolean
   artifact_retention_count: number
   task_log_retention_count: number
+  build_node_memory_mb: number
 }
 
 export interface SaveAppSettingsInput {
@@ -366,6 +367,7 @@ export interface SaveAppSettingsInput {
   auto_check_updates?: boolean | null
   artifact_retention_count?: number | null
   task_log_retention_count?: number | null
+  build_node_memory_mb?: number | null
 }
 
 export interface AppVersionInfo {
@@ -459,6 +461,7 @@ export interface StorageStats {
   updates_count: number
   artifact_retention_count: number
   task_log_retention_count: number
+  build_node_memory_mb: number
   worktrees: WorktreeCacheEntry[]
 }
 

@@ -2,6 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     GitHubReleaseAsset, GitHubReleaseEntry, UpdateCheckResult, UpdateProgressEvent,
 };
+use crate::validators::validate_external_http_url;
 use chrono::Utc;
 use regex::Regex;
 use serde::Deserialize;
@@ -628,8 +629,21 @@ fn ensure_dir_writable(dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
+fn validate_repo_release_url(url: &str, expected_repo: &str, label: &str) -> AppResult<String> {
+    let safe_url = validate_external_http_url(url)?;
+    let clean_repo = expected_repo.trim().to_ascii_lowercase();
+    let expected_prefix = format!("https://github.com/{clean_repo}/releases/download/");
+    if !safe_url.to_ascii_lowercase().starts_with(&expected_prefix) {
+        return Err(AppError::Validation(format!(
+            "{label} 不属于已配置的 GitHub 仓库 `{expected_repo}`，已拒绝下载"
+        )));
+    }
+    Ok(safe_url)
+}
+
 pub async fn download_and_apply_update<F>(
     data_dir: &Path,
+    expected_repo: &str,
     asset_name: &str,
     download_url: &str,
     checksum_url: Option<&str>,
@@ -641,10 +655,11 @@ where
     F: FnMut(UpdateProgressEvent),
 {
     let clean_name = sanitize_asset_filename(asset_name)?;
-    let trimmed_url = download_url.trim();
-    if !trimmed_url.starts_with("https://") && !trimmed_url.starts_with("http://") {
-        return Err(AppError::Validation("更新包下载地址无效".into()));
-    }
+    let trimmed_url = validate_repo_release_url(download_url, expected_repo, "更新包下载地址")?;
+    let validated_checksum_url = match checksum_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cs) => Some(validate_repo_release_url(cs, expected_repo, "SHA256 校验文件地址")?),
+        None => None,
+    };
 
     let is_setup_exe = clean_name.to_ascii_lowercase().contains("setup")
         || clean_name.to_ascii_lowercase().contains("installer");
@@ -661,7 +676,7 @@ where
     let updates_dir = data_dir.join("updates");
     tokio::fs::create_dir_all(&updates_dir).await?;
     let dest_path = updates_dir.join(&clean_name);
-    let effective_download_url = apply_proxy_url(trimmed_url, proxy_url);
+    let effective_download_url = apply_proxy_url(&trimmed_url, proxy_url);
 
     on_progress(UpdateProgressEvent {
         stage: "downloading".to_string(),
@@ -727,7 +742,7 @@ where
 
     let actual_sha256 = hex::encode(hasher.finalize());
 
-    if let Some(cs_url) = checksum_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cs_url) = validated_checksum_url.as_deref() {
         on_progress(UpdateProgressEvent {
             stage: "verifying".to_string(),
             downloaded_bytes: downloaded,
@@ -753,14 +768,23 @@ where
             .text()
             .await
             .map_err(|e| AppError::Deploy(format!("读取 SHA256 校验文件失败: {e}")))?;
-        if let Some(expected_sha256) = parse_sha256_for_file(&cs_text, &clean_name) {
-            if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-                let _ = std::fs::remove_file(&dest_path);
-                return Err(AppError::Deploy(format!(
-                    "更新包 SHA256 校验失败，已终止更新！期望: {expected_sha256}，实际: {actual_sha256}"
-                )));
-            }
+        let Some(expected_sha256) = parse_sha256_for_file(&cs_text, &clean_name) else {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(AppError::Deploy(format!(
+                "SHA256SUMS.txt 中缺少 `{clean_name}` 的校验摘要，已拒绝安装！"
+            )));
+        };
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(AppError::Deploy(format!(
+                "更新包 SHA256 校验失败，已终止更新！期望: {expected_sha256}，实际: {actual_sha256}"
+            )));
         }
+    } else {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(AppError::Deploy(
+            "该版本缺少 SHA256SUMS.txt 完整性校验文件，出于安全考虑已拒绝自动安装（请前往 GitHub 页面手动核验下载）".into(),
+        ));
     }
 
     on_progress(UpdateProgressEvent {
@@ -937,22 +961,31 @@ Start-Process -FilePath $targetPath
 }
 
 pub fn open_url_in_browser(url: &str) -> AppResult<()> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err(AppError::Validation("仅支持打开 http/https 链接".into()));
-    }
+    let safe_url = validate_external_http_url(url)?;
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| AppError::Deploy(format!("无法打开浏览器: {e}")))?;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = safe_url.encode_utf16().chain(std::iter::once(0)).collect();
+        // Native ShellExecuteW avoids cmd.exe shell metacharacter injection (&, |, ^, >)
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        } as isize;
+        if rc <= 32 {
+            return Err(AppError::Deploy(format!("无法打开浏览器（ShellExecute 错误码 {rc}）")));
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = trimmed;
+        let _ = safe_url;
         Err(AppError::Deploy("当前仅支持 Windows 平台打开链接".into()))
     }
 }

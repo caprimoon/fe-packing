@@ -39,6 +39,7 @@ pub fn run() {
             updater::ensure_exe_dir_backup_cleanup();
 
             let db = Arc::new(Database::open(&db_path)?);
+            let _ = db.mark_stale_running_tasks_interrupted();
             let locks = TaskLocks::default();
             let operator = std::env::var("USERNAME")
                 .or_else(|_| std::env::var("USER"))

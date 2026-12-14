@@ -30,6 +30,39 @@ fn out_dir_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._/-]+$").unwrap())
 }
 
+fn safe_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,80}$").unwrap())
+}
+
+pub fn is_safe_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty() && safe_id_re().is_match(trimmed)
+}
+
+pub fn validate_external_http_url(url: &str) -> AppResult<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("链接不能为空".into()));
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| AppError::Validation("仅支持打开 http/https 链接".into()))?;
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err(AppError::Validation("链接缺少有效主机名".into()));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || "\"<>`^|".contains(c))
+    {
+        return Err(AppError::Validation(
+            "链接包含非法空白或危险控制字符，已拒绝打开".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn validate_script_name(name: &str) -> AppResult<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || !script_re().is_match(trimmed) {
@@ -194,5 +227,20 @@ mod tests {
         assert_eq!(derive_default_env_label("build:237"), "237");
         assert_eq!(derive_default_env_label("build:93"), "93");
         assert_eq!(derive_default_env_label("build"), "default");
+    }
+
+    #[test]
+    fn validates_safe_ids_and_external_urls() {
+        assert!(is_safe_id("c67de3ef-0a20-42c9-a7b5-f72dfecf6c3d"));
+        assert!(is_safe_id("srv_01"));
+        assert!(!is_safe_id("../etc"));
+        assert!(!is_safe_id("a/b"));
+        assert!(!is_safe_id(""));
+
+        assert!(validate_external_http_url("https://github.com/caprimoon/fe-packing/releases/tag/v1.0.8").is_ok());
+        assert!(validate_external_http_url("https://example.com/a?x=1&y=2").is_ok());
+        assert!(validate_external_http_url("https://example.com/|calc.exe").is_err());
+        assert!(validate_external_http_url("https://example.com/ bad").is_err());
+        assert!(validate_external_http_url("file:///C:/Windows/win.ini").is_err());
     }
 }

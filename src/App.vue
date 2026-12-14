@@ -95,7 +95,7 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.7')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.8')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -440,14 +440,23 @@ async function selectEnvironment(envId: string) {
 }
 
 async function refreshCurrentEnvData() {
-  if (!selectedProjectId.value) return
-  const envs = await api.listEnvironments(selectedProjectId.value)
-  environmentsMap.value = { ...environmentsMap.value, [selectedProjectId.value]: envs }
+  const targetProjectId = selectedProjectId.value
+  const targetEnvId = selectedEnvironmentId.value
+  if (!targetProjectId) return
+
+  const envs = await api.listEnvironments(targetProjectId)
+  environmentsMap.value = { ...environmentsMap.value, [targetProjectId]: envs }
+  if (selectedProjectId.value !== targetProjectId || selectedEnvironmentId.value !== targetEnvId) {
+    return
+  }
 
   const [arts, tks] = await Promise.all([
-    api.listArtifacts(selectedProjectId.value, selectedEnvironmentId.value),
-    api.listTasks(selectedProjectId.value, selectedEnvironmentId.value),
+    api.listArtifacts(targetProjectId, targetEnvId),
+    api.listTasks(targetProjectId, targetEnvId),
   ])
+  if (selectedProjectId.value !== targetProjectId || selectedEnvironmentId.value !== targetEnvId) {
+    return
+  }
   artifacts.value = arts
   tasks.value = tks
   if (!selectedArtifactId.value || !arts.some((a) => a.id === selectedArtifactId.value)) {
@@ -983,6 +992,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         :active-task-label="activeTaskLabel"
         :last-task-status="lastTaskStatus"
         :last-task-exit-code="lastTaskExitCode"
+        :build-node-memory-mb="appSettings?.build_node_memory_mb ?? 0"
         @select-branch="(name) => (selectedBranchName = name)"
         @refresh-branches="handleRefreshBranches"
         @pull-branch="handleSyncBranchRequest"
@@ -999,6 +1009,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @delete-artifact="handleDeleteArtifact"
         @rebind-project="handleRebindProject"
         @auto-bind-projects="handleAutoBindProjects"
+        @open-storage="storageDialogOpen = true"
       />
     </div>
 

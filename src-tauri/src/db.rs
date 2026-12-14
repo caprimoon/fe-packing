@@ -10,8 +10,8 @@ use crate::models::{
 };
 use crate::scanner::load_project_favicon_data_url;
 use crate::validators::{
-    derive_default_env_label, validate_branch_or_sha, validate_out_dir, validate_remote_dir,
-    validate_script_name, validate_ssh_host, validate_ssh_username,
+    derive_default_env_label, is_safe_id, validate_branch_or_sha, validate_out_dir,
+    validate_remote_dir, validate_script_name, validate_ssh_host, validate_ssh_username,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -407,6 +407,9 @@ impl Database {
         let task_log_retention_count = Self::get_setting_raw(&conn, "task_log_retention_count")?
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(50);
+        let build_node_memory_mb = Self::get_setting_raw(&conn, "build_node_memory_mb")?
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         let wecom_has_secret = cfg
             .secret
             .as_deref()
@@ -441,6 +444,7 @@ impl Database {
             auto_check_updates,
             artifact_retention_count,
             task_log_retention_count,
+            build_node_memory_mb,
         })
     }
 
@@ -466,7 +470,8 @@ impl Database {
         let secret = if secret_enc.is_empty() {
             None
         } else {
-            Some(unprotect_local(&secret_enc)?)
+            // M15: Degrade cleanly if DPAPI secret came from another Windows profile/PC
+            unprotect_local(&secret_enc).ok().filter(|s| !s.is_empty())
         };
         let chat_type = match Self::get_setting_raw(&conn, "wecom_chat_type")?.as_deref() {
             Some("2") => 2,
@@ -481,7 +486,7 @@ impl Database {
         let webhook_url = if webhook_enc.is_empty() {
             None
         } else {
-            Some(unprotect_local(&webhook_enc)?)
+            unprotect_local(&webhook_enc).ok().filter(|s| !s.is_empty())
         };
         let notify_on_deploy = !matches!(
             Self::get_setting_raw(&conn, "wecom_notify_on_deploy")?.as_deref(),
@@ -527,11 +532,18 @@ impl Database {
         let ws_url_trimmed = input.wecom_ws_url.trim();
         let ws_url = if ws_url_trimmed.is_empty() {
             "wss://openws.work.weixin.qq.com".to_string()
-        } else if ws_url_trimmed.starts_with("wss://") || ws_url_trimmed.starts_with("ws://") {
-            ws_url_trimmed.to_string()
+        } else if let Some(rest) = ws_url_trimmed.strip_prefix("wss://") {
+            let host = rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase();
+            if host == "openws.work.weixin.qq.com" || host.ends_with(".weixin.qq.com") {
+                ws_url_trimmed.to_string()
+            } else {
+                return Err(AppError::Validation(
+                    "企微长连接地址仅允许企业微信官方域名（*.weixin.qq.com）".into(),
+                ));
+            }
         } else {
             return Err(AppError::Validation(
-                "企微长连接地址必须以 wss:// 或 ws:// 开头".into(),
+                "企微长连接地址必须使用安全加密的 wss:// 协议".into(),
             ));
         };
 
@@ -552,9 +564,13 @@ impl Database {
                 Self::get_setting_raw(&conn, "wecom_webhook_url_enc")?.unwrap_or_default();
             let next_webhook_enc = match input.wecom_webhook_url.as_deref().map(str::trim) {
                 Some(url) if !url.is_empty() => {
-                    if !url.starts_with("https://") && !url.starts_with("http://") {
+                    let rest = url.strip_prefix("https://").ok_or_else(|| {
+                        AppError::Validation("企微 Webhook 地址必须使用 https:// 协议".into())
+                    })?;
+                    let host = rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase();
+                    if host != "qyapi.weixin.qq.com" && !host.ends_with(".weixin.qq.com") {
                         return Err(AppError::Validation(
-                            "企微 Webhook 地址必须以 https:// 或 http:// 开头".into(),
+                            "企微 Webhook 地址仅允许企业微信官方域名（qyapi.weixin.qq.com）".into(),
                         ));
                     }
                     protect_local(url)?
@@ -623,16 +639,35 @@ impl Database {
             if let Some(log_keep) = input.task_log_retention_count {
                 Self::set_setting_raw(&conn, "task_log_retention_count", &log_keep.to_string())?;
             }
+            if let Some(mem_mb) = input.build_node_memory_mb {
+                let valid_mem = Self::validate_build_node_memory_mb(mem_mb)?;
+                Self::set_setting_raw(&conn, "build_node_memory_mb", &valid_mem.to_string())?;
+            }
         }
 
         self.get_app_settings()
+    }
+
+    pub fn validate_build_node_memory_mb(mem_mb: u32) -> AppResult<u32> {
+        if mem_mb == 0 || (512..=65536).contains(&mem_mb) {
+            Ok(mem_mb)
+        } else {
+            Err(AppError::Validation(
+                "全局构建内存上限必须为 0（跟随系统）或 512 ~ 65536 MB 之间的整数".into(),
+            ))
+        }
     }
 
     pub fn save_storage_settings(
         &self,
         artifact_retention_count: u32,
         task_log_retention_count: u32,
+        build_node_memory_mb: Option<u32>,
     ) -> AppResult<AppSettings> {
+        let valid_mem = match build_node_memory_mb {
+            Some(m) => Some(Self::validate_build_node_memory_mb(m)?),
+            None => None,
+        };
         {
             let conn = self.conn.lock().unwrap();
             Self::set_setting_raw(
@@ -645,8 +680,25 @@ impl Database {
                 "task_log_retention_count",
                 &task_log_retention_count.to_string(),
             )?;
+            if let Some(m) = valid_mem {
+                Self::set_setting_raw(&conn, "build_node_memory_mb", &m.to_string())?;
+            }
         }
         self.get_app_settings()
+    }
+
+    pub fn mark_stale_running_tasks_interrupted(&self) -> AppResult<usize> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE tasks
+             SET status = 'failed',
+                 error_message = COALESCE(error_message, '上次应用异常退出导致任务中断'),
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE status = 'running'",
+            params![now],
+        )?;
+        Ok(updated)
     }
 
     pub fn save_update_settings(
@@ -1864,11 +1916,16 @@ impl Database {
 
         // Remap imported IDs -> local matched IDs so cross-machine shares stay consistent
         let mut server_id_map: HashMap<String, String> = HashMap::new();
-        for (id, name, host, port, username, auth_type, enc_local, key_path, fp, remark) in prepared_servers {
+        for (id, name, host, port, username, auth_type, enc_local, key_path, _fp, remark) in prepared_servers {
+            let safe_import_id = if is_safe_id(&id) {
+                id.trim().to_string()
+            } else {
+                Uuid::new_v4().to_string()
+            };
             let existing_id: Option<String> = tx
                 .query_row(
                     "SELECT id FROM server_profiles WHERE id = ?1",
-                    params![id],
+                    params![safe_import_id],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -1882,18 +1939,19 @@ impl Database {
                     )
                     .optional()?);
 
-            let target_server_id = existing_id.clone().unwrap_or_else(|| id.clone());
+            let target_server_id = existing_id.clone().unwrap_or_else(|| safe_import_id.clone());
             server_id_map.insert(id, target_server_id.clone());
 
             if existing_id.is_some() && !upsert {
                 summary.servers_skipped += 1;
                 continue;
             }
+            // M3: Never import or overwrite TOFU host_fingerprint from shared config files
             tx.execute(
                 "INSERT INTO server_profiles (
                     id, name, host, port, username, auth_type, encrypted_secret,
                     private_key_path, host_fingerprint, remark, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     host = excluded.host,
@@ -1905,10 +1963,9 @@ impl Database {
                         ELSE server_profiles.encrypted_secret
                     END,
                     private_key_path = excluded.private_key_path,
-                    host_fingerprint = COALESCE(excluded.host_fingerprint, server_profiles.host_fingerprint),
                     remark = excluded.remark,
                     updated_at = excluded.updated_at",
-                params![target_server_id, name, host, port as i64, username, auth_type, enc_local, key_path, fp, remark, now],
+                params![target_server_id, name, host, port as i64, username, auth_type, enc_local, key_path, remark, now],
             )?;
             if existing_id.is_some() {
                 summary.servers_updated += 1;
@@ -1922,6 +1979,11 @@ impl Database {
         let mut unbound_counted_projects: HashSet<String> = HashSet::new();
 
         for p in bundle.projects {
+            let safe_project_id = if is_safe_id(&p.id) {
+                p.id.trim().to_string()
+            } else {
+                Uuid::new_v4().to_string()
+            };
             let trimmed_name = p.name.trim().to_string();
             let raw_path = p.repo_path.trim().to_string();
             let has_explicit_path = !is_unbound_repo_path(&raw_path);
@@ -1930,7 +1992,7 @@ impl Database {
             let matched: Option<(String, String)> = tx
                 .query_row(
                     "SELECT id, repo_path FROM projects WHERE id = ?1",
-                    params![p.id],
+                    params![safe_project_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
@@ -2014,7 +2076,7 @@ impl Database {
                 }
                 summary.projects_updated += 1;
             } else {
-                let target_project_id = p.id.clone();
+                let target_project_id = safe_project_id;
                 let mut target_repo_path = make_unbound_repo_path(&target_project_id);
                 if imported_path_valid {
                     let path_taken: bool = tx
@@ -2159,16 +2221,21 @@ impl Database {
                 )?;
                 summary.environments_updated += 1;
             } else {
+                let candidate_env_id = if is_safe_id(&e.id) {
+                    e.id.trim().to_string()
+                } else {
+                    Uuid::new_v4().to_string()
+                };
                 let id_taken: bool = tx
                     .query_row(
                         "SELECT COUNT(1) FROM environments WHERE id = ?1",
-                        params![e.id],
+                        params![candidate_env_id],
                         |r| r.get::<_, i64>(0),
                     )? > 0;
                 let insert_env_id = if id_taken {
                     Uuid::new_v4().to_string()
                 } else {
-                    e.id.clone()
+                    candidate_env_id
                 };
 
                 tx.execute(
@@ -2576,6 +2643,7 @@ mod tests {
                 auto_check_updates: None,
                 artifact_retention_count: None,
                 task_log_retention_count: None,
+                build_node_memory_mb: None,
             })
             .unwrap();
         assert!(!saved.system_notifications_enabled);
@@ -2608,6 +2676,7 @@ mod tests {
                 auto_check_updates: Some(false),
                 artifact_retention_count: Some(3),
                 task_log_retention_count: Some(40),
+                build_node_memory_mb: Some(8192),
             })
             .unwrap();
         assert!(updated.system_notifications_enabled);

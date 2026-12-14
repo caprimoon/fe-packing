@@ -206,10 +206,15 @@ export const api = {
     listen<UpdateProgressEvent>('update-progress', (e) => cb(e.payload)),
 
   getStorageStats: () => invoke<StorageStats>('get_storage_stats'),
-  saveStorageSettings: (artifactRetentionCount: number, taskLogRetentionCount: number) =>
+  saveStorageSettings: (
+    artifactRetentionCount: number,
+    taskLogRetentionCount: number,
+    buildNodeMemoryMb?: number | null,
+  ) =>
     invoke<AppSettings>('save_storage_settings', {
       artifactRetentionCount,
       taskLogRetentionCount,
+      buildNodeMemoryMb: buildNodeMemoryMb ?? null,
     }),
   runStorageCleanup: (params: {
     cleanArtifacts?: boolean
