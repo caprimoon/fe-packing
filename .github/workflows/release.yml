@@ -67,6 +67,27 @@ jobs:
           }
           $lines | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding ascii
 
+          $repo = "${{ github.repository }}"
+          $setupSize = (Get-Item $setup).Length
+          $portableSize = (Get-Item $portable).Length
+          $sumSize = (Get-Item "release-assets/SHA256SUMS.txt").Length
+          $nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $currentRelease = @{
+            tag_name = $tag
+            name = "FE Packing $tag"
+            body = "Automated Windows release $tag"
+            html_url = "https://github.com/$repo/releases/tag/$tag"
+            published_at = $nowIso
+            draft = $false
+            prerelease = ($tag -like "*-*")
+            assets = @(
+              @{ name = "FE-Packing-$tag-x64-setup.exe"; size = $setupSize; browser_download_url = "https://github.com/$repo/releases/download/$tag/FE-Packing-$tag-x64-setup.exe" },
+              @{ name = "FE-Packing-$tag-x64-portable.exe"; size = $portableSize; browser_download_url = "https://github.com/$repo/releases/download/$tag/FE-Packing-$tag-x64-portable.exe" },
+              @{ name = "SHA256SUMS.txt"; size = $sumSize; browser_download_url = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt" }
+            )
+          }
+          @($currentRelease) | ConvertTo-Json -Depth 6 | Out-File -FilePath "release-assets/releases.json" -Encoding utf8
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -76,3 +97,4 @@ jobs:
           files: |
             release-assets/*.exe
             release-assets/SHA256SUMS.txt
+            release-assets/releases.json

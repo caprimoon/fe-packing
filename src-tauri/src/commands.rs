@@ -973,7 +973,13 @@ pub async fn check_for_updates(
         }
         _ => settings.github_repo,
     };
-    fetch_github_releases(&target_repo, current_version(), &detect_install_mode()).await
+    fetch_github_releases(
+        &target_repo,
+        current_version(),
+        &detect_install_mode(),
+        &settings.github_proxy_url,
+    )
+    .await
 }
 
 #[tauri::command]

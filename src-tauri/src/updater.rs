@@ -3,11 +3,14 @@ use crate::models::{
     GitHubReleaseAsset, GitHubReleaseEntry, UpdateCheckResult, UpdateProgressEvent,
 };
 use chrono::Utc;
+use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
@@ -166,14 +169,15 @@ pub fn apply_proxy_url(url: &str, proxy: &str) -> String {
     format!("{}/{}", p.trim_end_matches('/'), url)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ApiReleaseAsset {
     name: String,
+    #[serde(default)]
     size: u64,
     browser_download_url: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ApiRelease {
     tag_name: String,
     name: Option<String>,
@@ -181,61 +185,171 @@ struct ApiRelease {
     html_url: String,
     published_at: Option<String>,
     created_at: Option<String>,
+    #[serde(default)]
     draft: bool,
+    #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     assets: Vec<ApiReleaseAsset>,
 }
 
-pub async fn fetch_github_releases(
-    repo: &str,
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReleasesManifestPayload {
+    List(Vec<ApiRelease>),
+    Wrapped { releases: Vec<ApiRelease> },
+}
+
+static API_ETAG_CACHE: OnceLock<Mutex<HashMap<String, (String, Vec<ApiRelease>)>>> =
+    OnceLock::new();
+
+fn api_etag_cache() -> &'static Mutex<HashMap<String, (String, Vec<ApiRelease>)>> {
+    API_ETAG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_releases_manifest_json(raw: &str) -> Option<Vec<ApiRelease>> {
+    let trimmed = raw.trim().trim_start_matches('\u{FEFF}');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<ReleasesManifestPayload>(trimmed).ok()? {
+        ReleasesManifestPayload::List(list) if !list.is_empty() => Some(list),
+        ReleasesManifestPayload::Wrapped { releases } if !releases.is_empty() => Some(releases),
+        _ => None,
+    }
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn atom_html_to_markdown(raw_html: &str) -> String {
+    let unescaped = unescape_xml_entities(raw_html);
+    let mut s = unescaped
+        .replace("\r\n", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("</li>", "\n")
+        .replace("</p>", "\n\n")
+        .replace("</h1>", "\n\n")
+        .replace("</h2>", "\n\n")
+        .replace("</h3>", "\n\n")
+        .replace("</h4>", "\n\n")
+        .replace("<li>", "- ");
+
+    if let Ok(re_code) = Regex::new(r"(?is)<code[^>]*>(.*?)</code>") {
+        s = re_code.replace_all(&s, "`$1`").to_string();
+    }
+    if let Ok(re_strong) = Regex::new(r"(?is)<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>") {
+        s = re_strong.replace_all(&s, "**$1**").to_string();
+    }
+    if let Ok(re_tags) = Regex::new(r"(?is)<[^>]+>") {
+        s = re_tags.replace_all(&s, "").to_string();
+    }
+    let cleaned = unescape_xml_entities(&s);
+    cleaned
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn synthesize_standard_assets(clean_repo: &str, tag: &str) -> Vec<ApiReleaseAsset> {
+    let base = format!("https://github.com/{clean_repo}/releases/download/{tag}");
+    vec![
+        ApiReleaseAsset {
+            name: format!("FE-Packing-{tag}-x64-setup.exe"),
+            size: 0,
+            browser_download_url: format!("{base}/FE-Packing-{tag}-x64-setup.exe"),
+        },
+        ApiReleaseAsset {
+            name: format!("FE-Packing-{tag}-x64-portable.exe"),
+            size: 0,
+            browser_download_url: format!("{base}/FE-Packing-{tag}-x64-portable.exe"),
+        },
+        ApiReleaseAsset {
+            name: "SHA256SUMS.txt".to_string(),
+            size: 0,
+            browser_download_url: format!("{base}/SHA256SUMS.txt"),
+        },
+    ]
+}
+
+fn parse_releases_atom_feed(xml: &str, clean_repo: &str) -> Vec<ApiRelease> {
+    let Ok(re_entry) = Regex::new(r"(?is)<entry>(.*?)</entry>") else {
+        return Vec::new();
+    };
+    let Ok(re_link) = Regex::new(r#"(?i)<link[^>]+href="([^"]+/releases/tag/([^"/]+))""#) else {
+        return Vec::new();
+    };
+    let Ok(re_title) = Regex::new(r"(?is)<title[^>]*>(.*?)</title>") else {
+        return Vec::new();
+    };
+    let Ok(re_updated) = Regex::new(r"(?is)<updated>(.*?)</updated>") else {
+        return Vec::new();
+    };
+    let Ok(re_content) = Regex::new(r"(?is)<content[^>]*>(.*?)</content>") else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for cap in re_entry.captures_iter(xml) {
+        let block = &cap[1];
+        let Some(link_cap) = re_link.captures(block) else {
+            continue;
+        };
+        let html_url = link_cap[1].trim().to_string();
+        let tag_name = link_cap[2].trim().to_string();
+        if tag_name.is_empty() {
+            continue;
+        }
+        let title = re_title
+            .captures(block)
+            .map(|c| unescape_xml_entities(c[1].trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tag_name.clone());
+        let published_at = re_updated
+            .captures(block)
+            .map(|c| c[1].trim().to_string())
+            .filter(|s| !s.is_empty());
+        let body = re_content
+            .captures(block)
+            .map(|c| atom_html_to_markdown(&c[1]))
+            .unwrap_or_default();
+
+        out.push(ApiRelease {
+            tag_name: tag_name.clone(),
+            name: Some(title),
+            body: Some(body),
+            html_url,
+            published_at,
+            created_at: None,
+            draft: false,
+            prerelease: tag_name.contains('-'),
+            assets: synthesize_standard_assets(clean_repo, &tag_name),
+        });
+        if out.len() >= 15 {
+            break;
+        }
+    }
+    out
+}
+
+fn build_update_check_result(
+    clean_repo: &str,
     current_ver: &str,
     install_mode: &str,
-) -> AppResult<UpdateCheckResult> {
-    let clean_repo = repo.trim();
-    let api_url = format!("https://api.github.com/repos/{clean_repo}/releases?per_page=15");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent(format!("FE-Packing/{current_ver}"))
-        .build()
-        .map_err(|e| AppError::Deploy(format!("初始化 HTTP 客户端失败: {e}")))?;
-
-    let resp = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| {
-            AppError::Deploy(format!(
-                "请求 GitHub Releases 失败（请检查网络连接或稍后重试）: {e}"
-            ))
-        })?;
-
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        return Err(AppError::NotFound(format!(
-            "未找到 GitHub 仓库 `{clean_repo}` 或暂无公开发布记录"
-        )));
-    }
-    if status.as_u16() == 403 {
-        return Err(AppError::Deploy(
-            "GitHub API 请求频率受限（HTTP 403），请稍后再试".into(),
-        ));
-    }
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(AppError::Deploy(format!(
-            "GitHub API 返回异常状态 ({status}): {body}"
-        )));
-    }
-
-    let raw_text = resp
-        .text()
-        .await
-        .map_err(|e| AppError::Deploy(format!("读取 GitHub Releases 响应失败: {e}")))?;
-    let api_releases: Vec<ApiRelease> = serde_json::from_str(&raw_text)
-        .map_err(|e| AppError::Deploy(format!("解析 GitHub Releases JSON 失败: {e}")))?;
-
+    api_releases: Vec<ApiRelease>,
+) -> UpdateCheckResult {
     let mut releases = Vec::new();
     for rel in api_releases.into_iter().filter(|r| !r.draft) {
         let version = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
@@ -286,7 +400,7 @@ pub async fn fetch_github_releases(
         .cloned();
     let has_update = latest_release.as_ref().is_some_and(|r| r.is_newer);
 
-    Ok(UpdateCheckResult {
+    UpdateCheckResult {
         current_version: current_ver.to_string(),
         install_mode: install_mode.to_string(),
         github_repo: clean_repo.to_string(),
@@ -294,7 +408,199 @@ pub async fn fetch_github_releases(
         latest_release,
         releases,
         checked_at: Utc::now().to_rfc3339(),
-    })
+    }
+}
+
+async fn get_text_with_optional_proxy(
+    client: &reqwest::Client,
+    raw_url: &str,
+    proxy_url: &str,
+) -> Option<String> {
+    let mut urls = Vec::new();
+    if !proxy_url.trim().is_empty() {
+        urls.push(apply_proxy_url(raw_url, proxy_url));
+    }
+    urls.push(raw_url.to_string());
+
+    for url in urls {
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_releases_via_manifest(
+    client: &reqwest::Client,
+    clean_repo: &str,
+    proxy_url: &str,
+) -> Option<Vec<ApiRelease>> {
+    let manifest_url = format!("https://github.com/{clean_repo}/releases/latest/download/releases.json");
+    let text = get_text_with_optional_proxy(client, &manifest_url, proxy_url).await?;
+    parse_releases_manifest_json(&text)
+}
+
+async fn fetch_releases_via_atom_or_latest(
+    client: &reqwest::Client,
+    clean_repo: &str,
+    proxy_url: &str,
+) -> Option<Vec<ApiRelease>> {
+    let atom_url = format!("https://github.com/{clean_repo}/releases.atom");
+    if let Some(xml) = get_text_with_optional_proxy(client, &atom_url, proxy_url).await {
+        let parsed = parse_releases_atom_feed(&xml, clean_repo);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+
+    // Last-resort fallback: resolve /releases/latest redirect to discover latest tag
+    let latest_url = format!("https://github.com/{clean_repo}/releases/latest");
+    let resp = client.get(&latest_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().as_str().to_string();
+    let tag = final_url
+        .split("/releases/tag/")
+        .nth(1)?
+        .split(['?', '#'])
+        .next()?
+        .trim()
+        .to_string();
+    if tag.is_empty() {
+        return None;
+    }
+    Some(vec![ApiRelease {
+        tag_name: tag.clone(),
+        name: Some(format!("FE Packing {tag}")),
+        body: Some(String::new()),
+        html_url: final_url,
+        published_at: None,
+        created_at: None,
+        draft: false,
+        prerelease: tag.contains('-'),
+        assets: synthesize_standard_assets(clean_repo, &tag),
+    }])
+}
+
+async fn fetch_releases_via_api_with_etag(
+    client: &reqwest::Client,
+    clean_repo: &str,
+) -> AppResult<Vec<ApiRelease>> {
+    let api_url = format!("https://api.github.com/repos/{clean_repo}/releases?per_page=15");
+    let cached = api_etag_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(clean_repo).cloned());
+
+    let mut req = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some((ref etag, _)) = cached {
+        req = req.header("If-None-Match", etag);
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        AppError::Deploy(format!(
+            "请求 GitHub Releases 失败（请检查网络连接或稍后重试）: {e}"
+        ))
+    })?;
+
+    let status = resp.status();
+    if status.as_u16() == 304 {
+        if let Some((_, list)) = cached {
+            return Ok(list);
+        }
+    }
+    if status.as_u16() == 404 {
+        return Err(AppError::NotFound(format!(
+            "未找到 GitHub 仓库 `{clean_repo}` 或暂无公开发布记录"
+        )));
+    }
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return Err(AppError::Deploy(
+            "GitHub API 请求频率受限（HTTP 403），请稍后再试".into(),
+        ));
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Deploy(format!(
+            "GitHub API 返回异常状态 ({status}): {body}"
+        )));
+    }
+
+    let next_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let raw_text = resp
+        .text()
+        .await
+        .map_err(|e| AppError::Deploy(format!("读取 GitHub Releases 响应失败: {e}")))?;
+    let api_releases: Vec<ApiRelease> = serde_json::from_str(&raw_text)
+        .map_err(|e| AppError::Deploy(format!("解析 GitHub Releases JSON 失败: {e}")))?;
+
+    if let Some(etag) = next_etag {
+        if let Ok(mut map) = api_etag_cache().lock() {
+            map.insert(clean_repo.to_string(), (etag, api_releases.clone()));
+        }
+    }
+    Ok(api_releases)
+}
+
+pub async fn fetch_github_releases(
+    repo: &str,
+    current_ver: &str,
+    install_mode: &str,
+    proxy_url: &str,
+) -> AppResult<UpdateCheckResult> {
+    let clean_repo = repo.trim();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("FE-Packing/{current_ver}"))
+        .build()
+        .map_err(|e| AppError::Deploy(format!("初始化 HTTP 客户端失败: {e}")))?;
+
+    // Tier 1: Static releases.json hosted on github.com CDN (zero api.github.com quota, proxy-friendly)
+    if let Some(manifest_releases) =
+        fetch_releases_via_manifest(&client, clean_repo, proxy_url).await
+    {
+        return Ok(build_update_check_result(
+            clean_repo,
+            current_ver,
+            install_mode,
+            manifest_releases,
+        ));
+    }
+
+    // Tier 2: Official GitHub REST API with ETag (304 Not Modified consumes zero quota)
+    match fetch_releases_via_api_with_etag(&client, clean_repo).await {
+        Ok(api_releases) => Ok(build_update_check_result(
+            clean_repo,
+            current_ver,
+            install_mode,
+            api_releases,
+        )),
+        Err(api_err) => {
+            // Tier 3: Zero-quota fallback via github.com/releases.atom & /releases/latest
+            if let Some(fallback_releases) =
+                fetch_releases_via_atom_or_latest(&client, clean_repo, proxy_url).await
+            {
+                return Ok(build_update_check_result(
+                    clean_repo,
+                    current_ver,
+                    install_mode,
+                    fallback_releases,
+                ));
+            }
+            Err(api_err)
+        }
+    }
 }
 
 fn sanitize_asset_filename(asset_name: &str) -> AppResult<String> {
@@ -760,5 +1066,51 @@ b4e2c3d4e5f6a708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f81 *./FE-Packing-v
             "detached powershell script failed to produce output at {}",
             output.display()
         );
+    }
+
+    #[test]
+    fn parses_releases_manifest_array_and_wrapped_object() {
+        let arr_json = r####"[{
+            "tag_name": "v1.0.7",
+            "name": "FE Packing v1.0.7",
+            "body": "### 更新\n- 绕开 403 限流",
+            "html_url": "https://github.com/caprimoon/fe-packing/releases/tag/v1.0.7",
+            "published_at": "2026-12-14T03:00:00Z",
+            "assets": [{
+                "name": "FE-Packing-v1.0.7-x64-setup.exe",
+                "size": 7000000,
+                "browser_download_url": "https://github.com/caprimoon/fe-packing/releases/download/v1.0.7/FE-Packing-v1.0.7-x64-setup.exe"
+            }]
+        }]"####;
+        let parsed = parse_releases_manifest_json(arr_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].tag_name, "v1.0.7");
+
+        let wrapped = format!(r#"{{"releases": {arr_json}}}"#);
+        let parsed_wrapped = parse_releases_manifest_json(&wrapped).unwrap();
+        assert_eq!(parsed_wrapped.len(), 1);
+        assert_eq!(parsed_wrapped[0].assets.len(), 1);
+    }
+
+    #[test]
+    fn parses_github_releases_atom_feed_and_builds_assets() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>FE Packing v1.0.7</title>
+    <updated>2026-12-14T03:30:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/caprimoon/fe-packing/releases/tag/v1.0.7"/>
+    <content type="html">&lt;h3&gt;更新说明&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;修复 &lt;strong&gt;403&lt;/strong&gt; 限流&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>"#;
+        let parsed = parse_releases_atom_feed(atom, "caprimoon/fe-packing");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].tag_name, "v1.0.7");
+        assert!(parsed[0].body.as_deref().unwrap().contains("**403**"));
+        assert_eq!(parsed[0].assets.len(), 3);
+        assert!(parsed[0]
+            .assets
+            .iter()
+            .any(|a| a.name == "FE-Packing-v1.0.7-x64-setup.exe"));
     }
 }
