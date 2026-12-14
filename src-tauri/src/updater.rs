@@ -7,7 +7,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
@@ -16,6 +16,9 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x00000008;
@@ -466,6 +469,34 @@ where
     Ok(clean_name)
 }
 
+#[cfg(windows)]
+fn spawn_detached_powershell_script(script_path: &Path, script_body: &str) -> AppResult<()> {
+    // Prefix UTF-8 BOM so Windows PowerShell 5.1 parses paths containing non-ASCII characters reliably.
+    let mut content = String::with_capacity(script_body.len() + 3);
+    content.push('\u{FEFF}');
+    content.push_str(script_body);
+    std::fs::write(script_path, content.as_bytes())?;
+
+    // IMPORTANT: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS when spawning powershell.exe,
+    // as those Win32 flags conflict and cause powershell.exe to terminate immediately before executing the script.
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| AppError::Deploy(format!("启动自动更新脚本失败: {e}")))?;
+    Ok(())
+}
+
 fn launch_windows_update(
     downloaded_exe: &Path,
     current_exe: &Path,
@@ -477,20 +508,31 @@ fn launch_windows_update(
         if is_setup_exe {
             if install_mode == "nsis" {
                 // NSIS `/P` passive mode skips MUI_PAGE_FINISH (`RunMainBinary`),
-                // so a detached helper waits for exit, runs silent/passive `/P /UPDATE`,
+                // so a detached helper waits for exit, runs passive `/P /UPDATE`,
                 // removes the installer cache, and relaunches the updated binary.
                 let updates_dir = downloaded_exe
                     .parent()
                     .ok_or_else(|| AppError::Deploy("无法定位更新缓存目录".into()))?;
                 let script_path = updates_dir.join("apply-nsis-update.ps1");
+                let log_path = updates_dir.join("last-update.log");
                 let pid = std::process::id();
                 let target_escaped = current_exe.to_string_lossy().replace('\'', "''");
                 let setup_escaped = downloaded_exe.to_string_lossy().replace('\'', "''");
+                let log_escaped = log_path.to_string_lossy().replace('\'', "''");
                 let script_content = format!(
                     r#"$ErrorActionPreference = 'SilentlyContinue'
 $targetPid = {pid}
 $targetPath = '{target_escaped}'
 $setupPath = '{setup_escaped}'
+$logPath = '{log_escaped}'
+
+function Write-UpdateLog([string]$msg) {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8
+}}
+
+Set-Content -Path $logPath -Value "=== FE Packing NSIS Auto Update ===" -Encoding UTF8
+Write-UpdateLog "Waiting for PID $targetPid to exit..."
 
 for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
@@ -498,31 +540,23 @@ for ($i = 0; $i -lt 80; $i++) {{
 }}
 
 Start-Sleep -Milliseconds 300
+Write-UpdateLog "Running installer: $setupPath /P /UPDATE"
 $proc = Start-Process -FilePath $setupPath -ArgumentList '/P', '/UPDATE' -PassThru -Wait
+$exitCode = if ($proc) {{ $proc.ExitCode }} else {{ -1 }}
+Write-UpdateLog "Installer exited with code: $exitCode"
+
 Start-Sleep -Milliseconds 500
 Remove-Item -Path $setupPath -Force -ErrorAction SilentlyContinue
+Write-UpdateLog "Cleaned up installer package; launching: $targetPath"
 
-if ($proc -and $proc.ExitCode -eq 0 -and (Test-Path $targetPath)) {{
+if (Test-Path $targetPath) {{
     Start-Process -FilePath $targetPath
-}} elseif (Test-Path $targetPath) {{
-    Start-Process -FilePath $targetPath
+}} else {{
+    Write-UpdateLog "Target exe not found: $targetPath"
 }}
 "#
                 );
-                std::fs::write(&script_path, script_content)?;
-
-                Command::new("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        &script_path.to_string_lossy(),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-                    .spawn()
-                    .map_err(|e| AppError::Deploy(format!("启动安装包自动更新脚本失败: {e}")))?;
+                spawn_detached_powershell_script(&script_path, &script_content)?;
                 return Ok(());
             }
 
@@ -537,15 +571,26 @@ if ($proc -and $proc.ExitCode -eq 0 -and (Test-Path $targetPath)) {{
             .parent()
             .ok_or_else(|| AppError::Deploy("无法定位更新缓存目录".into()))?;
         let script_path = updates_dir.join("apply-portable-update.ps1");
+        let log_path = updates_dir.join("last-update.log");
         let pid = std::process::id();
         let target_escaped = current_exe.to_string_lossy().replace('\'', "''");
         let source_escaped = downloaded_exe.to_string_lossy().replace('\'', "''");
+        let log_escaped = log_path.to_string_lossy().replace('\'', "''");
         let script_content = format!(
             r#"$ErrorActionPreference = 'Stop'
 $targetPid = {pid}
 $targetPath = '{target_escaped}'
 $sourcePath = '{source_escaped}'
+$logPath = '{log_escaped}'
 $backupPath = "$targetPath.old"
+
+function Write-UpdateLog([string]$msg) {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+}}
+
+Set-Content -Path $logPath -Value "=== FE Packing Portable Auto Update ===" -Encoding UTF8 -ErrorAction SilentlyContinue
+Write-UpdateLog "Waiting for PID $targetPid to exit..."
 
 for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
@@ -563,7 +608,9 @@ try {{
     Copy-Item -Path $sourcePath -Destination $targetPath -Force
     Remove-Item $backupPath -Force -ErrorAction SilentlyContinue
     Remove-Item $sourcePath -Force -ErrorAction SilentlyContinue
+    Write-UpdateLog "Replaced target exe successfully."
 }} catch {{
+    Write-UpdateLog "Replace failed: $_"
     if ((Test-Path $backupPath) -and -not (Test-Path $targetPath)) {{
         Move-Item -Path $backupPath -Destination $targetPath -Force -ErrorAction SilentlyContinue
     }}
@@ -572,20 +619,7 @@ try {{
 Start-Process -FilePath $targetPath
 "#,
         );
-        std::fs::write(&script_path, script_content)?;
-
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                &script_path.to_string_lossy(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-            .spawn()
-            .map_err(|e| AppError::Deploy(format!("启动便携版自更新脚本失败: {e}")))?;
+        spawn_detached_powershell_script(&script_path, &script_content)?;
         return Ok(());
     }
 
@@ -695,6 +729,36 @@ b4e2c3d4e5f6a708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f81 *./FE-Packing-v
         assert_eq!(
             apply_proxy_url("https://github.com/a/b/releases/download/v1/x.exe", ""),
             "https://github.com/a/b/releases/download/v1/x.exe"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawns_detached_powershell_script_with_utf8_bom_and_chinese_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nested = tmp.path().join("测试目录");
+        std::fs::create_dir_all(&nested).unwrap();
+        let script = nested.join("update-check.ps1");
+        let output = nested.join("result.txt");
+        let output_escaped = output.to_string_lossy().replace('\'', "''");
+        let body = format!("Set-Content -Path '{output_escaped}' -Value 'OK' -Encoding UTF8\n");
+
+        spawn_detached_powershell_script(&script, &body).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if output.exists() {
+                let raw = std::fs::read_to_string(&output).unwrap_or_default();
+                let cleaned = raw.trim().trim_start_matches('\u{FEFF}');
+                if cleaned == "OK" {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!(
+            "detached powershell script failed to produce output at {}",
+            output.display()
         );
     }
 }
