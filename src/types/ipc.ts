@@ -346,6 +346,9 @@ export interface AppSettings {
   artifact_retention_count: number
   task_log_retention_count: number
   build_node_memory_mb: number
+  detected_node_memory_mb?: number | null
+  detected_node_memory_source?: string
+  detected_node_options?: string | null
 }
 
 export interface SaveAppSettingsInput {
@@ -462,6 +465,9 @@ export interface StorageStats {
   artifact_retention_count: number
   task_log_retention_count: number
   build_node_memory_mb: number
+  detected_node_memory_mb?: number | null
+  detected_node_memory_source?: string
+  detected_node_options?: string | null
   worktrees: WorktreeCacheEntry[]
 }
 

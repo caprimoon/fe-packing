@@ -78,7 +78,13 @@ async function handleSaveAndCleanup() {
     })
     await refreshStats()
     emit('cleaned')
-    successMsg.value = `已保存策略并完成清理：归档产物 ${cleaned.artifacts_removed} 份、日志 ${cleaned.logs_removed} 条、更新缓存 ${cleaned.updates_removed} 项（共释放 ${formatBytes(cleaned.freed_bytes)}）`
+    const memLabel =
+      saved.build_node_memory_mb > 0
+        ? `${saved.build_node_memory_mb} MB（全局配置）`
+        : saved.detected_node_memory_mb
+          ? `跟随系统（${saved.detected_node_memory_mb} MB）`
+          : '跟随系统'
+    successMsg.value = `已保存策略（Node 内存：${memLabel}）并完成清理：归档产物 ${cleaned.artifacts_removed} 份、日志 ${cleaned.logs_removed} 条、更新缓存 ${cleaned.updates_removed} 项（共释放 ${formatBytes(cleaned.freed_bytes)}）`
   } catch (err) {
     errorMsg.value = String(err)
   } finally {
@@ -365,7 +371,12 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
             <div class="flex flex-wrap gap-1">
               <button
                 v-for="opt in [
-                  { label: '跟随系统', val: 0 },
+                  {
+                    label: stats?.detected_node_memory_mb
+                      ? `跟随系统 (${stats.detected_node_memory_mb} MB)`
+                      : '跟随系统',
+                    val: 0,
+                  },
                   { label: '4 GB (4096)', val: 4096 },
                   { label: '8 GB (8192)', val: 8192 },
                   { label: '12 GB (12288)', val: 12288 },
@@ -384,6 +395,29 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
                 {{ opt.label }}
               </button>
             </div>
+          </div>
+          <div class="rounded border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] text-foreground">
+            <template v-if="buildNodeMemoryMb > 0">
+              当前将生效：<strong class="font-mono text-primary">{{ buildNodeMemoryMb }} MB</strong>
+              <span class="text-muted-foreground">
+                （覆盖系统检测值
+                <code class="font-mono">{{
+                  stats?.detected_node_memory_mb ? `${stats.detected_node_memory_mb} MB` : '默认'
+                }}</code>
+                ，保存后即时生效）
+              </span>
+            </template>
+            <template v-else>
+              当前实际生效：<strong class="font-mono text-primary">{{
+                stats?.detected_node_memory_mb ? `${stats.detected_node_memory_mb} MB` : '检测中...'
+              }}</strong>
+              <span class="text-muted-foreground">
+                （来源：{{ stats?.detected_node_memory_source || '系统环境'
+                }}<template v-if="stats?.detected_node_options">
+                  · <code class="font-mono">{{ stats.detected_node_options }}</code></template
+                >）
+              </span>
+            </template>
           </div>
           <p class="text-[10px] text-muted-foreground">
             大型 Vite / Vue 项目打包报 JavaScript heap out of memory (134) 时，推荐设为 8192 MB（无需改项目代码，对所有项目即时生效）。

@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -528,22 +528,118 @@ fn read_registry_env_string(root: windows_sys::Win32::System::Registry::HKEY, su
     }
 }
 
-fn read_windows_registry_node_options() -> Option<String> {
+fn read_windows_registry_node_options_with_source() -> Option<(String, &'static str)> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         if let Some(user_val) = read_registry_env_string(HKEY_CURRENT_USER, "Environment", "NODE_OPTIONS") {
-            return Some(user_val);
+            return Some((user_val, "Windows 用户注册表"));
         }
-        read_registry_env_string(
+        if let Some(sys_val) = read_registry_env_string(
             HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
             "NODE_OPTIONS",
-        )
+        ) {
+            return Some((sys_val, "Windows 系统注册表"));
+        }
+        None
     }
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+fn read_windows_registry_node_options() -> Option<String> {
+    read_windows_registry_node_options_with_source().map(|(v, _)| v)
+}
+
+pub fn parse_max_old_space_size_mb(opts: &str) -> Option<u32> {
+    let tokens: Vec<&str> = opts.split_whitespace().collect();
+    let mut found = None;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if let Some(val) = tok.strip_prefix("--max-old-space-size=") {
+            if let Ok(n) = val.trim().parse::<u32>() {
+                if n > 0 {
+                    found = Some(n);
+                }
+            }
+        } else if tok == "--max-old-space-size" && idx + 1 < tokens.len() {
+            if let Ok(n) = tokens[idx + 1].trim().parse::<u32>() {
+                if n > 0 {
+                    found = Some(n);
+                }
+            }
+            idx += 1;
+        }
+        idx += 1;
+    }
+    found
+}
+
+fn probe_default_node_v8_heap_limit_mb() -> Option<u32> {
+    static CACHED_LIMIT: OnceLock<Option<u32>> = OnceLock::new();
+    *CACHED_LIMIT.get_or_init(|| {
+        let mut cmd = Command::new("node");
+        cmd.args([
+            "-e",
+            "console.log(Math.round(require('v8').getHeapStatistics().heap_size_limit / 1024 / 1024))",
+        ])
+        .env_remove("NODE_OPTIONS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedSystemNodeMemory {
+    pub memory_mb: Option<u32>,
+    pub source: String,
+    pub node_options: Option<String>,
+}
+
+pub fn detect_system_node_memory() -> DetectedSystemNodeMemory {
+    let proc_opts = std::env::var("NODE_OPTIONS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (opts, source_label) = match proc_opts {
+        Some(v) => (Some(v), "当前进程环境变量"),
+        None => match read_windows_registry_node_options_with_source() {
+            Some((v, src)) => (Some(v), src),
+            None => (None, "Node.js 默认上限"),
+        },
+    };
+
+    if let Some(ref raw_opts) = opts {
+        if let Some(mb) = parse_max_old_space_size_mb(raw_opts) {
+            return DetectedSystemNodeMemory {
+                memory_mb: Some(mb),
+                source: source_label.to_string(),
+                node_options: Some(raw_opts.clone()),
+            };
+        }
+    }
+
+    let default_mb = probe_default_node_v8_heap_limit_mb();
+    DetectedSystemNodeMemory {
+        memory_mb: default_mb,
+        source: "Node.js 默认上限".to_string(),
+        node_options: opts,
     }
 }
 
@@ -952,5 +1048,13 @@ mod tests {
 
         let (v3, _) = resolve_effective_node_options(None, None, 0);
         assert_eq!(v3, None);
+
+        assert_eq!(parse_max_old_space_size_mb("--max-old-space-size=8192"), Some(8192));
+        assert_eq!(
+            parse_max_old_space_size_mb("--dns-result-order=ipv4first --max-old-space-size 12288"),
+            Some(12288)
+        );
+        assert_eq!(parse_max_old_space_size_mb("--max-old-space-size=4096 --max-old-space-size=8192"), Some(8192));
+        assert_eq!(parse_max_old_space_size_mb("--trace-warnings"), None);
     }
 }

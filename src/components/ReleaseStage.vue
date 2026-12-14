@@ -63,6 +63,8 @@ const props = defineProps<{
   lastTaskStatus: string | null
   lastTaskExitCode: number | null
   buildNodeMemoryMb?: number
+  detectedNodeMemoryMb?: number | null
+  detectedNodeMemorySource?: string
 }>()
 
 const emit = defineEmits<{
@@ -613,13 +615,19 @@ const canRollback = computed(() => {
                 <button
                   type="button"
                   class="rounded px-1.5 py-0.5 font-mono text-foreground hover:bg-secondary hover:text-primary transition-colors cursor-pointer"
-                  title="点击调整全局 Node 堆内存上限（解决大项目打包内存溢出）"
+                  :title="
+                    buildNodeMemoryMb && buildNodeMemoryMb > 0
+                      ? `全局配置：--max-old-space-size=${buildNodeMemoryMb}（点击调整）`
+                      : `跟随系统（来源：${detectedNodeMemorySource || '系统检测'}，点击调整）`
+                  "
                   @click="emit('open-storage')"
                 >
                   {{
                     buildNodeMemoryMb && buildNodeMemoryMb > 0
                       ? `${buildNodeMemoryMb} MB (全局配置)`
-                      : '跟随系统 / 注册表'
+                      : detectedNodeMemoryMb
+                        ? `跟随系统 (${detectedNodeMemoryMb} MB)`
+                        : '跟随系统 / 注册表'
                   }}
                 </button>
               </div>

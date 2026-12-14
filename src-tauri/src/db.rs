@@ -410,6 +410,8 @@ impl Database {
         let build_node_memory_mb = Self::get_setting_raw(&conn, "build_node_memory_mb")?
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
+        drop(conn);
+        let detected_node = crate::builder::detect_system_node_memory();
         let wecom_has_secret = cfg
             .secret
             .as_deref()
@@ -445,6 +447,9 @@ impl Database {
             artifact_retention_count,
             task_log_retention_count,
             build_node_memory_mb,
+            detected_node_memory_mb: detected_node.memory_mb,
+            detected_node_memory_source: detected_node.source,
+            detected_node_options: detected_node.node_options,
         })
     }
 

@@ -95,7 +95,7 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.8')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.9')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -993,6 +993,8 @@ async function handleViewTaskLog(task: TaskRecord) {
         :last-task-status="lastTaskStatus"
         :last-task-exit-code="lastTaskExitCode"
         :build-node-memory-mb="appSettings?.build_node_memory_mb ?? 0"
+        :detected-node-memory-mb="appSettings?.detected_node_memory_mb ?? null"
+        :detected-node-memory-source="appSettings?.detected_node_memory_source ?? ''"
         @select-branch="(name) => (selectedBranchName = name)"
         @refresh-branches="handleRefreshBranches"
         @pull-branch="handleSyncBranchRequest"

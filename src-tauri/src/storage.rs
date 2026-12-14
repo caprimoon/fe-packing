@@ -494,6 +494,9 @@ pub fn compute_storage_stats(
         artifact_retention_count: settings.artifact_retention_count,
         task_log_retention_count: settings.task_log_retention_count,
         build_node_memory_mb: settings.build_node_memory_mb,
+        detected_node_memory_mb: settings.detected_node_memory_mb,
+        detected_node_memory_source: settings.detected_node_memory_source,
+        detected_node_options: settings.detected_node_options,
         worktrees,
     })
 }

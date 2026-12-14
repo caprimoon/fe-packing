@@ -463,6 +463,12 @@ pub struct AppSettings {
     pub task_log_retention_count: u32,
     #[serde(default)]
     pub build_node_memory_mb: u32,
+    #[serde(default)]
+    pub detected_node_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub detected_node_memory_source: String,
+    #[serde(default)]
+    pub detected_node_options: Option<String>,
 }
 
 fn default_artifact_retention_count() -> u32 {
@@ -619,6 +625,12 @@ pub struct StorageStats {
     pub task_log_retention_count: u32,
     #[serde(default)]
     pub build_node_memory_mb: u32,
+    #[serde(default)]
+    pub detected_node_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub detected_node_memory_source: String,
+    #[serde(default)]
+    pub detected_node_options: Option<String>,
     #[serde(default)]
     pub worktrees: Vec<WorktreeCacheEntry>,
 }
