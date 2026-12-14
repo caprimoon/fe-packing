@@ -464,7 +464,7 @@ pub struct AppSettings {
 }
 
 fn default_artifact_retention_count() -> u32 {
-    3
+    2
 }
 
 fn default_task_log_retention_count() -> u32 {

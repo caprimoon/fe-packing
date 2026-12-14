@@ -33,7 +33,7 @@ const deletingDirName = ref<string | null>(null)
 const errorMsg = ref<string | null>(null)
 const successMsg = ref<string | null>(null)
 
-const artifactRetention = ref<number>(3)
+const artifactRetention = ref<number>(2)
 const taskLogRetention = ref<number>(50)
 
 watch(open, async (val) => {
@@ -292,7 +292,7 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
             <Input v-model.number="artifactRetention" type="number" min="0" max="100" class="font-mono" />
             <div class="flex flex-wrap gap-1">
               <button
-                v-for="n in [3, 5, 10, 0]"
+                v-for="n in [2, 3, 5, 10, 0]"
                 :key="`art-${n}`"
                 type="button"
                 class="rounded border px-1.5 py-0.5 text-[10px] cursor-pointer"

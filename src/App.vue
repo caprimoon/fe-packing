@@ -95,7 +95,7 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.5')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.6')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -312,6 +312,11 @@ function syncBranchForEnvironment(
   }
 }
 
+const AUTO_FETCH_COOLDOWN_MS = 30_000
+const lastAutoFetchByProject = new Map<string, number>()
+const lastFetchOnlineByProject = new Map<string, boolean>()
+const inFlightFetchProjects = new Set<string>()
+
 async function syncLocalBranchDiffs(projectId: string) {
   try {
     const freshBranches = await api.readProjectBranches(projectId)
@@ -323,14 +328,93 @@ async function syncLocalBranchDiffs(projectId: string) {
   }
 }
 
+async function refreshBranchesForProject(
+  projectId: string,
+  options: { silent: boolean; force: boolean },
+) {
+  const proj = projects.value.find((p) => p.id === projectId)
+  if (!proj || isUnboundRepoPath(proj.repo_path)) return
+
+  if (inFlightFetchProjects.has(projectId)) {
+    if (selectedProjectId.value === projectId) {
+      refreshingBranches.value = true
+    }
+    return
+  }
+
+  if (!options.force) {
+    const lastAt = lastAutoFetchByProject.get(projectId) ?? 0
+    if (Date.now() - lastAt < AUTO_FETCH_COOLDOWN_MS) {
+      if (selectedProjectId.value === projectId && lastFetchOnlineByProject.has(projectId)) {
+        branchOnline.value = lastFetchOnlineByProject.get(projectId) ?? null
+      }
+      return
+    }
+  }
+
+  inFlightFetchProjects.add(projectId)
+  if (selectedProjectId.value === projectId) {
+    refreshingBranches.value = true
+  }
+  if (!options.silent) {
+    toastError.value = null
+    toastSuccess.value = null
+  }
+
+  try {
+    const res = await api.refreshProjectBranches(projectId)
+    lastAutoFetchByProject.set(projectId, Date.now())
+    lastFetchOnlineByProject.set(projectId, res.online)
+    projects.value = projects.value.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            last_branches: res.branches,
+            last_fetched_at: res.online ? res.fetched_at : p.last_fetched_at,
+          }
+        : p,
+    )
+    if (selectedProjectId.value === projectId) {
+      branchOnline.value = res.online
+      branchFetchError.value = res.fetch_error
+      const updatedProj = projects.value.find((p) => p.id === projectId)
+      if (
+        res.branches.length > 0 &&
+        !res.branches.some((b) => b.name === selectedBranchName.value)
+      ) {
+        syncBranchForEnvironment(updatedProj, selectedEnvironment.value)
+      }
+    }
+  } catch (err) {
+    if (selectedProjectId.value === projectId) {
+      if (!options.silent) {
+        toastError.value = String(err)
+      } else {
+        branchOnline.value = false
+        branchFetchError.value = String(err)
+      }
+    }
+  } finally {
+    inFlightFetchProjects.delete(projectId)
+    if (selectedProjectId.value === projectId) {
+      refreshingBranches.value = false
+    }
+  }
+}
+
 async function selectProject(projectId: string, preferredEnvId?: string) {
   selectedProjectId.value = projectId
-  branchOnline.value = null
+  branchOnline.value = lastFetchOnlineByProject.get(projectId) ?? null
   branchFetchError.value = null
+  refreshingBranches.value = inFlightFetchProjects.has(projectId)
+
   await syncLocalBranchDiffs(projectId)
+  if (selectedProjectId.value !== projectId) return
 
   const proj = projects.value.find((p) => p.id === projectId)
   const envs = environmentsMap.value[projectId] ?? (await api.listEnvironments(projectId))
+  if (selectedProjectId.value !== projectId) return
+
   environmentsMap.value = { ...environmentsMap.value, [projectId]: envs }
   if (preferredEnvId && envs.some((e) => e.id === preferredEnvId)) {
     selectedEnvironmentId.value = preferredEnvId
@@ -340,6 +424,10 @@ async function selectProject(projectId: string, preferredEnvId?: string) {
   const activeEnv = envs.find((e) => e.id === selectedEnvironmentId.value) ?? null
   syncBranchForEnvironment(proj, activeEnv)
   await refreshCurrentEnvData()
+  if (selectedProjectId.value !== projectId) return
+
+  // Non-blocking background remote fetch with 30s per-project cooldown
+  void refreshBranchesForProject(projectId, { silent: true, force: false })
 }
 
 async function selectEnvironment(envId: string) {
@@ -369,22 +457,7 @@ async function refreshCurrentEnvData() {
 
 async function handleRefreshBranches() {
   if (!selectedProject.value) return
-  refreshingBranches.value = true
-  toastError.value = null
-  toastSuccess.value = null
-  try {
-    const res = await api.refreshProjectBranches(selectedProject.value.id)
-    branchOnline.value = res.online
-    branchFetchError.value = res.fetch_error
-    projects.value = await api.listProjects()
-    if (res.branches.length > 0 && !res.branches.some((b) => b.name === selectedBranchName.value)) {
-      selectedBranchName.value = res.branches[0].name
-    }
-  } catch (err) {
-    toastError.value = String(err)
-  } finally {
-    refreshingBranches.value = false
-  }
+  await refreshBranchesForProject(selectedProject.value.id, { silent: false, force: true })
 }
 
 function handleSyncBranchRequest() {
@@ -403,7 +476,10 @@ async function executeSyncBranch() {
   toastError.value = null
   toastSuccess.value = null
   try {
-    const res = await api.syncProjectBranch(selectedProject.value.id, selectedBranchName.value)
+    const projectId = selectedProject.value.id
+    const res = await api.syncProjectBranch(projectId, selectedBranchName.value)
+    lastAutoFetchByProject.set(projectId, Date.now())
+    lastFetchOnlineByProject.set(projectId, true)
     branchOnline.value = true
     branchFetchError.value = null
     projects.value = await api.listProjects()

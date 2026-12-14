@@ -403,7 +403,7 @@ impl Database {
         );
         let artifact_retention_count = Self::get_setting_raw(&conn, "artifact_retention_count")?
             .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(3);
+            .unwrap_or(2);
         let task_log_retention_count = Self::get_setting_raw(&conn, "task_log_retention_count")?
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(50);

@@ -307,7 +307,7 @@ const canRollback = computed(() => {
             size="sm"
             class="h-7 px-2.5"
             :disabled="isProjectUnbound || refreshingBranches || pullingBranch"
-            title="执行 git fetch 刷新远端最新提交与差异（不修改本地工作区文件）"
+            title="切换项目时会自动静默对比远端（30 秒内防重复）；点击可立即手动执行 git fetch 刷新最新差异（不修改本地工作区文件）"
             @click="emit('refresh-branches')"
           >
             <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': refreshingBranches }" />
