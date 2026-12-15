@@ -33,11 +33,13 @@ import TerminalDrawer from '@/components/TerminalDrawer.vue'
 import type {
   ArtifactRecord,
   BranchInfo,
+  EnvTaskSession,
   EnvironmentRecord,
   ProjectRecord,
   ServerProfile,
   TaskLogEvent,
   TaskRecord,
+  TerminalTaskTab,
 } from '@/types/ipc'
 import { formatBytes, formatDuration, formatTime, isUnboundRepoPath } from '@/lib/utils'
 
@@ -58,10 +60,18 @@ const props = defineProps<{
   busy: boolean
   activeTaskType: 'build' | 'deploy' | 'rollback' | null
   stoppingBuild?: boolean
+  sameProjectBusyForBuild?: EnvTaskSession | null
+  sameProjectBusyForDeploy?: EnvTaskSession | null
   inspectingRemote: boolean
   comparingDiff?: boolean
   logs: TaskLogEvent[]
   activeTaskLabel: string | null
+  terminalRunning?: boolean
+  terminalCanStop?: boolean
+  terminalStopping?: boolean
+  terminalTabs?: TerminalTaskTab[]
+  activeTerminalEnvId?: string | null
+  terminalJumpTarget?: { projectId: string; environmentId: string } | null
   lastTaskStatus: string | null
   lastTaskExitCode: number | null
   buildNodeMemoryMb?: number
@@ -75,6 +85,9 @@ const emit = defineEmits<{
   (e: 'pull-branch'): void
   (e: 'start-build'): void
   (e: 'cancel-build'): void
+  (e: 'cancel-terminal-build'): void
+  (e: 'select-terminal-tab', envId: string): void
+  (e: 'jump-to-env', target: { projectId: string; environmentId: string }): void
   (e: 'select-artifact', artifactId: string): void
   (e: 'inspect-remote'): void
   (e: 'request-deploy', artifact: ArtifactRecord): void
@@ -115,18 +128,36 @@ function commitShaMatches(a?: string | null, b?: string | null): boolean {
   return la.startsWith(lb) || lb.startsWith(la)
 }
 
-const masterBranch = computed(() => {
-  return (
-    props.branches.find((b) => b.name === 'master') ??
-    props.branches.find((b) => b.name === 'main') ??
-    null
-  )
+const branchHeadMap = computed(() => {
+  const map = new Map<string, BranchInfo>()
+  for (const b of props.branches) {
+    map.set(b.name, b)
+  }
+  return map
 })
 
-function isLatestMasterArtifact(art: ArtifactRecord): boolean {
-  const m = masterBranch.value
-  if (!m) return false
-  return art.commit_sha === m.commit_sha || art.commit_short_sha === m.short_sha
+// Match each artifact against its own branch's latest HEAD; if the same commit was built multiple times,
+// only mark the newest archived build for that branch.
+const latestBranchArtifactIds = computed(() => {
+  const ids = new Set<string>()
+  const seenBranches = new Set<string>()
+  for (const art of props.artifacts) {
+    if (seenBranches.has(art.branch)) continue
+    const branchInfo = branchHeadMap.value.get(art.branch)
+    if (!branchInfo) continue
+    if (
+      commitShaMatches(art.commit_sha, branchInfo.commit_sha) ||
+      art.commit_short_sha === branchInfo.short_sha
+    ) {
+      ids.add(art.id)
+      seenBranches.add(art.branch)
+    }
+  }
+  return ids
+})
+
+function isLatestBranchArtifact(art: ArtifactRecord): boolean {
+  return latestBranchArtifactIds.value.has(art.id)
 }
 
 function isLiveRemoteArtifact(art: ArtifactRecord): boolean {
@@ -167,6 +198,7 @@ const hasBranchDiff = computed(() => {
 const canDeploy = computed(() => {
   return (
     !props.busy &&
+    !props.sameProjectBusyForDeploy &&
     !!selectedArtifact.value &&
     !!props.environment?.server_id &&
     !!props.environment?.remote_dir
@@ -176,11 +208,18 @@ const canDeploy = computed(() => {
 const canRollback = computed(() => {
   return (
     !props.busy &&
+    !props.sameProjectBusyForDeploy &&
     !!props.environment?.server_id &&
     !!props.environment?.remote_dir &&
     (remoteStatus.value?.previous?.exists ?? false)
   )
 })
+
+function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
+  if (t === 'build') return '构建'
+  if (t === 'deploy') return '部署'
+  return '回滚'
+}
 </script>
 
 <template>
@@ -557,13 +596,47 @@ const canRollback = computed(() => {
                 <Button
                   v-else
                   variant="default"
-                  :disabled="busy || isProjectUnbound || !branch"
+                  :disabled="busy || !!sameProjectBusyForBuild || isProjectUnbound || !branch"
                   @click="emit('start-build')"
                 >
-                  <Hammer class="h-3.5 w-3.5" />
-                  <span>开始构建</span>
+                  <Loader2 v-if="sameProjectBusyForBuild" class="h-3.5 w-3.5 animate-spin" />
+                  <Hammer v-else class="h-3.5 w-3.5" />
+                  <span>
+                    {{
+                      sameProjectBusyForBuild
+                        ? `等待 ${sameProjectBusyForBuild.environmentName} 完成...`
+                        : '开始构建'
+                    }}
+                  </span>
                 </Button>
               </div>
+            </div>
+
+            <!-- Notice when another environment in the SAME project is currently busy -->
+            <div
+              v-if="sameProjectBusyForBuild"
+              class="mt-3 flex items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+            >
+              <div class="flex items-center gap-1.5 min-w-0">
+                <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600" />
+                <span class="truncate">
+                  同项目「<strong>{{ sameProjectBusyForBuild.environmentName }}</strong>」正在{{
+                    taskTypeLabel(sameProjectBusyForBuild.taskType)
+                  }}中（共享隔离工作树，完成后即可启动当前环境）
+                </span>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 font-medium text-amber-900 underline hover:text-amber-700 cursor-pointer"
+                @click="
+                  emit('jump-to-env', {
+                    projectId: sameProjectBusyForBuild.projectId,
+                    environmentId: sameProjectBusyForBuild.environmentId,
+                  })
+                "
+              >
+                切过去查看
+              </button>
             </div>
 
             <!-- Warning banner when local/remote branch is out of sync -->
@@ -681,7 +754,12 @@ const canRollback = computed(() => {
                     <span class="font-medium text-foreground truncate max-w-32" :title="art.branch">
                       {{ art.branch }}
                     </span>
-                    <Badge v-if="isLatestMasterArtifact(art)" variant="default" class="text-[10px]">
+                    <Badge
+                      v-if="isLatestBranchArtifact(art)"
+                      variant="default"
+                      class="text-[10px]"
+                      :title="`与 ${art.branch} 分支最新提交一致`"
+                    >
                       最新版本
                     </Badge>
                     <Badge
@@ -755,9 +833,10 @@ const canRollback = computed(() => {
                   <span class="text-[11px] font-semibold text-primary">待部署产物</span>
                   <div class="flex items-center gap-1">
                     <Badge
-                      v-if="selectedArtifact && isLatestMasterArtifact(selectedArtifact)"
+                      v-if="selectedArtifact && isLatestBranchArtifact(selectedArtifact)"
                       variant="default"
                       class="px-1 py-0 text-[10px]"
+                      :title="`与 ${selectedArtifact.branch} 分支最新提交一致`"
                     >
                       最新版本
                     </Badge>
@@ -916,13 +995,18 @@ const canRollback = computed(() => {
         <TerminalDrawer
           :logs="logs"
           :active-task-label="activeTaskLabel"
-          :running="busy"
-          :can-stop="isBuilding"
-          :stopping="stoppingBuild"
+          :running="terminalRunning ?? busy"
+          :can-stop="terminalCanStop ?? isBuilding"
+          :stopping="terminalStopping ?? stoppingBuild"
+          :tabs="terminalTabs"
+          :active-tab-env-id="activeTerminalEnvId"
+          :jump-target="terminalJumpTarget"
           :last-status="lastTaskStatus"
           :last-exit-code="lastTaskExitCode"
           @clear="emit('clear-logs')"
-          @stop="emit('cancel-build')"
+          @stop="emit('cancel-terminal-build')"
+          @select-tab="(envId) => emit('select-terminal-tab', envId)"
+          @jump-to-env="(target) => emit('jump-to-env', target)"
         />
       </div>
 
@@ -1001,16 +1085,21 @@ const canRollback = computed(() => {
         </div>
 
         <TerminalDrawer
-          v-if="logs.length > 0 || busy"
+          v-if="logs.length > 0 || (terminalRunning ?? busy) || (terminalTabs?.length ?? 0) > 0"
           :logs="logs"
           :active-task-label="activeTaskLabel"
-          :running="busy"
-          :can-stop="isBuilding"
-          :stopping="stoppingBuild"
+          :running="terminalRunning ?? busy"
+          :can-stop="terminalCanStop ?? isBuilding"
+          :stopping="terminalStopping ?? stoppingBuild"
+          :tabs="terminalTabs"
+          :active-tab-env-id="activeTerminalEnvId"
+          :jump-target="terminalJumpTarget"
           :last-status="lastTaskStatus"
           :last-exit-code="lastTaskExitCode"
           @clear="emit('clear-logs')"
-          @stop="emit('cancel-build')"
+          @stop="emit('cancel-terminal-build')"
+          @select-tab="(envId) => emit('select-terminal-tab', envId)"
+          @jump-to-env="(target) => emit('jump-to-env', target)"
         />
       </div>
     </div>

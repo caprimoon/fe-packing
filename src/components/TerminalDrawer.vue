@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import {
+  ArrowUpRight,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -14,7 +15,7 @@ import {
   Check,
 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
-import type { TaskLogEvent } from '@/types/ipc'
+import type { TaskLogEvent, TerminalTaskTab } from '@/types/ipc'
 
 const props = defineProps<{
   logs: TaskLogEvent[]
@@ -22,6 +23,9 @@ const props = defineProps<{
   running: boolean
   canStop?: boolean
   stopping?: boolean
+  tabs?: TerminalTaskTab[]
+  activeTabEnvId?: string | null
+  jumpTarget?: { projectId: string; environmentId: string } | null
   lastStatus: string | null
   lastExitCode: number | null
 }>()
@@ -29,6 +33,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'clear'): void
   (e: 'stop'): void
+  (e: 'select-tab', envId: string): void
+  (e: 'jump-to-env', target: { projectId: string; environmentId: string }): void
 }>()
 
 const collapsed = ref(false)
@@ -85,6 +91,31 @@ async function copyAll() {
 
 <template>
   <section class="flex flex-col overflow-hidden rounded-lg border border-terminal-border bg-terminal-bg text-terminal-fg shadow-2xs">
+    <!-- Multi-task Tab Strip (auto-shown when background tasks are running in other environments) -->
+    <div
+      v-if="tabs && tabs.length > 0"
+      class="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-terminal-border bg-slate-950/60 px-2 pt-1.5"
+    >
+      <button
+        v-for="tab in tabs"
+        :key="tab.environmentId"
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-t border-x border-t px-2.5 py-1 text-[11px] transition-colors cursor-pointer"
+        :class="
+          tab.environmentId === activeTabEnvId
+            ? 'border-slate-700 bg-terminal-bg text-slate-100 font-medium -mb-px'
+            : 'border-transparent text-slate-400 hover:bg-slate-900/60 hover:text-slate-200'
+        "
+        @click="emit('select-tab', tab.environmentId)"
+      >
+        <span
+          v-if="tab.running"
+          class="h-1.5 w-1.5 rounded-full bg-blue-400 animate-pulse shrink-0"
+        />
+        <span>{{ tab.label }}</span>
+      </button>
+    </div>
+
     <!-- Header bar -->
     <div class="flex h-9 items-center justify-between gap-2 border-b border-terminal-border px-3">
       <div class="flex min-w-0 items-center gap-2.5">
@@ -131,6 +162,17 @@ async function copyAll() {
       </div>
 
       <div class="flex shrink-0 items-center gap-1.5">
+        <button
+          v-if="jumpTarget"
+          type="button"
+          class="flex h-6 items-center gap-1 rounded border border-blue-500/40 bg-blue-500/15 px-2 text-[11px] text-blue-200 hover:bg-blue-500/25 cursor-pointer"
+          title="切换到此任务对应的项目与环境"
+          @click="emit('jump-to-env', jumpTarget)"
+        >
+          <ArrowUpRight class="h-3 w-3" />
+          <span>切到此环境</span>
+        </button>
+
         <button
           v-if="running && canStop"
           type="button"

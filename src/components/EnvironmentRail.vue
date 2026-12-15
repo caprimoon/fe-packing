@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { FolderOpen, GitBranch, HardDrive, Layers, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { FolderOpen, GitBranch, HardDrive, Layers, Loader2, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
-import type { EnvironmentRecord, ProjectRecord, ServerProfile } from '@/types/ipc'
+import type { EnvRunningSummary, EnvironmentRecord, ProjectRecord, ServerProfile } from '@/types/ipc'
 import { formatTime, isUnboundRepoPath } from '@/lib/utils'
 
 const props = defineProps<{
@@ -12,6 +12,7 @@ const props = defineProps<{
   environments: EnvironmentRecord[]
   selectedEnvironmentId: string | null
   servers: ServerProfile[]
+  runningByEnv?: Record<string, EnvRunningSummary>
 }>()
 
 const emit = defineEmits<{
@@ -35,6 +36,13 @@ function effectiveBranch(env: EnvironmentRecord): string {
 function serverName(serverId: string | null): string {
   if (!serverId) return '未绑定服务器'
   return props.servers.find((s) => s.id === serverId)?.name ?? '未知服务器'
+}
+
+function runningLabel(info: EnvRunningSummary): string {
+  if (info.stopping) return '停止中'
+  if (info.taskType === 'build') return '构建中'
+  if (info.taskType === 'deploy') return '部署中'
+  return '回滚中'
 }
 </script>
 
@@ -129,8 +137,17 @@ function serverName(serverId: string | null): string {
       >
         <div class="flex items-start justify-between gap-1.5">
           <div class="min-w-0 flex-1">
-            <div class="truncate text-xs font-semibold text-foreground" :title="env.display_name">
-              {{ env.display_name }}
+            <div class="flex items-center gap-1.5 min-w-0">
+              <div class="truncate text-xs font-semibold text-foreground" :title="env.display_name">
+                {{ env.display_name }}
+              </div>
+              <span
+                v-if="runningByEnv?.[env.id]"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground"
+              >
+                <Loader2 class="h-2.5 w-2.5 animate-spin" />
+                <span>{{ runningLabel(runningByEnv[env.id]) }}</span>
+              </span>
             </div>
             <div class="mt-1 flex flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">
               <span>{{ env.script_name }}</span>

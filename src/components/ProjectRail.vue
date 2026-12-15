@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Check, CheckSquare, FolderGit2, Pin, Plus, Trash2 } from 'lucide-vue-next'
+import { Check, CheckSquare, FolderGit2, Loader2, Pin, Plus, Trash2 } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Checkbox from '@/components/ui/Checkbox.vue'
-import type { ProjectRecord } from '@/types/ipc'
+import type { ProjectRecord, ProjectRunningSummary } from '@/types/ipc'
 import { isUnboundRepoPath } from '@/lib/utils'
 
 const props = defineProps<{
   projects: ProjectRecord[]
   selectedProjectId: string | null
+  runningByProject?: Record<string, ProjectRunningSummary>
 }>()
 
 const emit = defineEmits<{
@@ -222,12 +223,22 @@ const projectSections = computed(() => {
           </div>
 
           <div class="min-w-0 flex-1">
-            <div
-              class="truncate text-xs font-semibold"
-              :class="!batchMode && p.id === selectedProjectId ? 'text-primary' : 'text-foreground'"
-              :title="p.name"
-            >
-              {{ p.name }}
+            <div class="flex items-center gap-1.5 min-w-0">
+              <div
+                class="truncate text-xs font-semibold"
+                :class="!batchMode && p.id === selectedProjectId ? 'text-primary' : 'text-foreground'"
+                :title="p.name"
+              >
+                {{ p.name }}
+              </div>
+              <span
+                v-if="runningByProject?.[p.id]"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1 py-0.5 text-[10px] font-medium text-primary border border-primary/30"
+                :title="runningByProject[p.id].label"
+              >
+                <Loader2 class="h-2.5 w-2.5 animate-spin" />
+                <span class="max-w-14 truncate">{{ runningByProject[p.id].count > 1 ? `${runningByProject[p.id].count}任务` : '运行中' }}</span>
+              </span>
             </div>
             <div
               v-if="isUnboundRepoPath(p.repo_path)"

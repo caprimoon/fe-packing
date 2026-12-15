@@ -283,6 +283,44 @@ export interface TaskLogEvent {
   exit_code: number | null
 }
 
+export type ActiveTaskKind = 'build' | 'deploy' | 'rollback'
+
+export interface EnvTaskSession {
+  environmentId: string
+  projectId: string
+  projectName: string
+  environmentName: string
+  taskType: ActiveTaskKind
+  label: string
+  running: boolean
+  stopping: boolean
+  status: string | null
+  exitCode: number | null
+  startedAt: number
+  logs: TaskLogEvent[]
+  isHistoryView?: boolean
+}
+
+export interface TerminalTaskTab {
+  environmentId: string
+  projectId: string
+  label: string
+  running: boolean
+  taskType: ActiveTaskKind
+  isCurrentEnv: boolean
+}
+
+export interface ProjectRunningSummary {
+  count: number
+  label: string
+  taskType: ActiveTaskKind
+}
+
+export interface EnvRunningSummary {
+  taskType: ActiveTaskKind
+  stopping: boolean
+}
+
 export interface ConnectionTestResult {
   ok: boolean
   message: string
