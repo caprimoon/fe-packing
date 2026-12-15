@@ -95,7 +95,7 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.9')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.10')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -854,7 +854,13 @@ async function handleViewTaskLog(task: TaskRecord) {
     .map((line) => ({
       task_id: task.id,
       environment_id: task.environment_id,
-      stream: line.includes('[stderr]') ? 'stderr' : line.includes('[stdout]') ? 'stdout' : 'system',
+      stream: line.includes('[stderr]')
+        ? 'stderr'
+        : line.includes('[warn]')
+          ? 'warn'
+          : line.includes('[stdout]')
+            ? 'stdout'
+            : 'system',
       line,
       timestamp: task.started_at,
       done: false,

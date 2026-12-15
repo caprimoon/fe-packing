@@ -12,6 +12,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -331,7 +332,9 @@ fn execute_build_steps<S: LogSink>(
         ),
     }
 
-    // Strict dependency check: install only when node_modules is missing or lockfile hash changed
+    // Dependency check: install when node_modules is missing or lockfile/package.json changed.
+    // Prefer strict lockfile install (`pnpm install --frozen-lockfile` / `npm ci`); if it fails
+    // specifically due to an outdated lockfile, warn loudly and auto-fallback inside the isolated worktree.
     let lockfile_name = if package_manager == "npm" {
         "package-lock.json"
     } else {
@@ -343,20 +346,32 @@ fn execute_build_steps<S: LogSink>(
     } else {
         "no-lockfile".to_string()
     };
+    let current_pkg_hash = sha256_file(&pkg_json_path).map_err(|e| (None, e))?;
 
     let marker_path = wt_dir.join(".fe-packing-lockhash");
     let prev_marker = std::fs::read_to_string(&marker_path).ok();
     let node_modules_exists = wt_dir.join("node_modules").exists();
-    let expected_marker = format!("{package_manager}:{current_lock_hash}");
+    let (strict_marker, fallback_marker) =
+        compute_dependency_markers(package_manager, &current_lock_hash, &current_pkg_hash);
 
-    if !node_modules_exists || prev_marker.as_deref() != Some(expected_marker.as_str()) {
+    if node_modules_exists && prev_marker.as_deref() == Some(strict_marker.as_str()) {
+        sink.log("system", "依赖与锁文件校验一致，跳过依赖安装");
+    } else if node_modules_exists && prev_marker.as_deref() == Some(fallback_marker.as_str()) {
+        sink.log(
+            "warn",
+            &format!(
+                "⚠ 依赖与清单校验一致，跳过依赖安装（当前依赖由非严格锁文件降级安装生成，建议尽快在项目中同步更新并提交 `{lockfile_name}`）"
+            ),
+        );
+    } else {
+        let strict_lockfile_install = lock_path.exists();
         let install_args: Vec<&str> = if package_manager == "npm" {
-            if lock_path.exists() {
+            if strict_lockfile_install {
                 vec!["ci"]
             } else {
                 vec!["install", "--no-audit", "--no-fund"]
             }
-        } else if lock_path.exists() {
+        } else if strict_lockfile_install {
             vec!["install", "--frozen-lockfile"]
         } else {
             vec!["install"]
@@ -369,7 +384,7 @@ fn execute_build_steps<S: LogSink>(
                 install_args.join(" ")
             ),
         );
-        let code = run_pkg_command(
+        let (code, install_output) = run_pkg_command_with_capture(
             &wt_dir,
             package_manager,
             &install_args,
@@ -377,16 +392,57 @@ fn execute_build_steps<S: LogSink>(
             sink,
         )
         .map_err(|e| (None, e))?;
+
+        let mut used_fallback = false;
         if code != 0 {
-            return Err((
-                Some(code),
-                AppError::Build(format!("依赖安装失败，退出码 {code}")),
-            ));
+            if strict_lockfile_install
+                && is_lockfile_outdated_error(package_manager, &install_output)
+            {
+                let fb_args = fallback_install_args(package_manager);
+                sink.log(
+                    "warn",
+                    &format!(
+                        "⚠ 检测到 `{lockfile_name}` 与 `package.json` 不同步，严格安装失败（退出码 {code}），自动降级执行 `{} {}`（改动仅限隔离工作树，不影响本地仓库；建议后续在项目中重新安装并提交 `{lockfile_name}`）",
+                        package_manager,
+                        fb_args.join(" ")
+                    ),
+                );
+                let fb_code = run_pkg_command(
+                    &wt_dir,
+                    package_manager,
+                    &fb_args,
+                    effective_node_opts.as_deref(),
+                    sink,
+                )
+                .map_err(|e| (None, e))?;
+                if fb_code != 0 {
+                    return Err((
+                        Some(fb_code),
+                        AppError::Build(format!("降级依赖安装失败，退出码 {fb_code}")),
+                    ));
+                }
+                used_fallback = true;
+                sink.log(
+                    "warn",
+                    &format!(
+                        "⚠ 降级依赖安装已完成，将继续执行构建；请尽快同步提交 `{lockfile_name}` 以恢复严格锁定"
+                    ),
+                );
+            } else {
+                return Err((
+                    Some(code),
+                    AppError::Build(format!("依赖安装失败，退出码 {code}")),
+                ));
+            }
         }
-        std::fs::write(&marker_path, &expected_marker)
+
+        let marker_to_write = if used_fallback {
+            &fallback_marker
+        } else {
+            &strict_marker
+        };
+        std::fs::write(&marker_path, marker_to_write)
             .map_err(|e| (None, AppError::Io(e)))?;
-    } else {
-        sink.log("system", "依赖与锁文件校验一致，跳过依赖安装");
     }
 
     sink.log(
@@ -678,6 +734,99 @@ pub fn resolve_effective_node_options(
     (base, source)
 }
 
+fn compute_dependency_markers(
+    package_manager: &str,
+    lock_hash: &str,
+    pkg_hash: &str,
+) -> (String, String) {
+    let base = format!("{package_manager}:{lock_hash}:{pkg_hash}");
+    (format!("{base}|strict"), format!("{base}|fallback"))
+}
+
+fn fallback_install_args(pkg_mgr: &str) -> Vec<&'static str> {
+    if pkg_mgr == "npm" {
+        vec!["install", "--no-audit", "--no-fund"]
+    } else {
+        vec!["install", "--no-frozen-lockfile"]
+    }
+}
+
+fn is_lockfile_outdated_error(pkg_mgr: &str, output: &str) -> bool {
+    if pkg_mgr == "npm" {
+        let lower = output.to_ascii_lowercase();
+        (lower.contains("package.json")
+            && lower.contains("package-lock.json")
+            && lower.contains("in sync"))
+            || (lower.contains("update your lock file") && lower.contains("npm install"))
+            || lower.contains("invalid: lock file's")
+            || (lower.contains("npm ci") && lower.contains("from lock file"))
+    } else {
+        if output.contains("ERR_PNPM_OUTDATED_LOCKFILE")
+            || output.contains("ERR_PNPM_LOCKFILE_CONFIG_MISMATCH")
+        {
+            return true;
+        }
+        let lower = output.to_ascii_lowercase();
+        lower.contains("frozen-lockfile")
+            && (lower.contains("not up to date")
+                || lower.contains("outdated")
+                || lower.contains("doesn't match")
+                || lower.contains("does not match"))
+    }
+}
+
+struct BoundedOutputCapture {
+    head: Vec<String>,
+    tail: VecDeque<String>,
+}
+
+impl BoundedOutputCapture {
+    const MAX_HEAD_LINES: usize = 100;
+    const MAX_TAIL_LINES: usize = 100;
+    const MAX_LINE_BYTES: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, line: &str) {
+        let clipped = if line.len() > Self::MAX_LINE_BYTES {
+            let mut end = Self::MAX_LINE_BYTES;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
+        } else {
+            line
+        };
+        let owned = clipped.to_string();
+        if self.head.len() < Self::MAX_HEAD_LINES {
+            self.head.push(owned);
+        } else {
+            if self.tail.len() >= Self::MAX_TAIL_LINES {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(owned);
+        }
+    }
+
+    fn combined(&self) -> String {
+        let mut out = String::new();
+        for l in &self.head {
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in &self.tail {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
+}
+
 fn run_pkg_command<S: LogSink>(
     cwd: &Path,
     pkg_mgr: &str,
@@ -685,6 +834,29 @@ fn run_pkg_command<S: LogSink>(
     effective_node_options: Option<&str>,
     sink: &S,
 ) -> AppResult<i32> {
+    let (code, _) =
+        run_pkg_command_internal(cwd, pkg_mgr, args, effective_node_options, sink, false)?;
+    Ok(code)
+}
+
+fn run_pkg_command_with_capture<S: LogSink>(
+    cwd: &Path,
+    pkg_mgr: &str,
+    args: &[&str],
+    effective_node_options: Option<&str>,
+    sink: &S,
+) -> AppResult<(i32, String)> {
+    run_pkg_command_internal(cwd, pkg_mgr, args, effective_node_options, sink, true)
+}
+
+fn run_pkg_command_internal<S: LogSink>(
+    cwd: &Path,
+    pkg_mgr: &str,
+    args: &[&str],
+    effective_node_options: Option<&str>,
+    sink: &S,
+    capture_output: bool,
+) -> AppResult<(i32, String)> {
     let bin = resolve_pkg_executable(pkg_mgr);
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd)
@@ -703,20 +875,33 @@ fn run_pkg_command<S: LogSink>(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let captured = capture_output.then(|| Mutex::new(BoundedOutputCapture::new()));
 
     std::thread::scope(|scope| {
         if let Some(out) = stdout {
+            let cap_ref = captured.as_ref();
             scope.spawn(move || {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
+                    if let Some(m) = cap_ref {
+                        if let Ok(mut buf) = m.lock() {
+                            buf.push(&line);
+                        }
+                    }
                     sink.log("stdout", &line);
                 }
             });
         }
         if let Some(err) = stderr {
+            let cap_ref = captured.as_ref();
             scope.spawn(move || {
                 let reader = BufReader::new(err);
                 for line in reader.lines().map_while(Result::ok) {
+                    if let Some(m) = cap_ref {
+                        if let Ok(mut buf) = m.lock() {
+                            buf.push(&line);
+                        }
+                    }
                     sink.log("stderr", &line);
                 }
             });
@@ -726,7 +911,11 @@ fn run_pkg_command<S: LogSink>(
     let status = child
         .wait()
         .map_err(|e| AppError::Build(format!("等待 `{bin}` 进程失败: {e}")))?;
-    Ok(status.code().unwrap_or(-1))
+    let text = captured
+        .and_then(|m| m.into_inner().ok())
+        .map(|b| b.combined())
+        .unwrap_or_default();
+    Ok((status.code().unwrap_or(-1), text))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1056,5 +1245,78 @@ mod tests {
         );
         assert_eq!(parse_max_old_space_size_mb("--max-old-space-size=4096 --max-old-space-size=8192"), Some(8192));
         assert_eq!(parse_max_old_space_size_mb("--trace-warnings"), None);
+    }
+
+    #[test]
+    fn detects_lockfile_outdated_errors_precisely() {
+        let pnpm_real_err = concat!(
+            "\u{2009}ERR_PNPM_OUTDATED_LOCKFILE\u{2009} Cannot install with \"frozen-lockfile\" because pnpm-lock.yaml is not up to date with <ROOT>\\package.json\n",
+            "Failure reason:\n",
+            "* 2 dependencies are mismatched:\n",
+            "  - @vitejs/plugin-vue (lockfile: ^5.0.5, manifest: ^6.0.3)\n"
+        );
+        assert!(is_lockfile_outdated_error("pnpm", pnpm_real_err));
+        assert!(is_lockfile_outdated_error(
+            "pnpm",
+            "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH overrides changed"
+        ));
+        assert!(!is_lockfile_outdated_error(
+            "pnpm",
+            "ERR_PNPM_FETCH_404 GET https://registry.npmjs.org/nonexistent: Not Found - 404"
+        ));
+        assert!(!is_lockfile_outdated_error(
+            "pnpm",
+            "ERR_PNPM_META_FETCH_FAIL request failed, reason: getaddrinfo ENOTFOUND"
+        ));
+
+        let npm_real_err = "\
+npm error code EUSAGE\n\
+npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.\n";
+        assert!(is_lockfile_outdated_error("npm", npm_real_err));
+        assert!(is_lockfile_outdated_error(
+            "npm",
+            "npm error Invalid: lock file's vite@5.0.0 does not satisfy vite@6.0.0"
+        ));
+        assert!(!is_lockfile_outdated_error(
+            "npm",
+            "npm error code ENOTFOUND\nnpm error network request failed"
+        ));
+
+        assert_eq!(
+            fallback_install_args("pnpm"),
+            vec!["install", "--no-frozen-lockfile"]
+        );
+        assert_eq!(
+            fallback_install_args("npm"),
+            vec!["install", "--no-audit", "--no-fund"]
+        );
+    }
+
+    #[test]
+    fn bounded_output_capture_preserves_head_and_tail_and_utf8() {
+        let mut cap = BoundedOutputCapture::new();
+        cap.push("ERR_PNPM_OUTDATED_LOCKFILE header error");
+        for i in 0..300 {
+            cap.push(&format!("  - dep-{i} (lockfile: ^1.0.0, manifest: ^2.0.0)"));
+        }
+        // Push an oversized multi-byte UTF-8 string to verify safe char-boundary slicing
+        let long_cjk = "中文错误日志".repeat(200);
+        cap.push(&long_cjk);
+        cap.push("final tail line");
+
+        let text = cap.combined();
+        assert!(text.contains("ERR_PNPM_OUTDATED_LOCKFILE header error"));
+        assert!(text.contains("final tail line"));
+        assert!(is_lockfile_outdated_error("pnpm", &text));
+    }
+
+    #[test]
+    fn dependency_markers_track_lockfile_manifest_and_mode() {
+        let (strict1, fb1) = compute_dependency_markers("pnpm", "lockA", "pkgA");
+        let (strict2, _) = compute_dependency_markers("pnpm", "lockA", "pkgB");
+        assert_ne!(strict1, fb1);
+        assert_ne!(strict1, strict2);
+        assert!(strict1.ends_with("|strict"));
+        assert!(fb1.ends_with("|fallback"));
     }
 }

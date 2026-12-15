@@ -183,6 +183,7 @@ async function copyAll() {
         <span
           :class="{
             'text-sky-300': entry.stream === 'system',
+            'text-amber-300 font-medium': entry.stream === 'warn',
             'text-red-400': entry.stream === 'stderr',
             'text-slate-200': entry.stream === 'stdout',
           }"
