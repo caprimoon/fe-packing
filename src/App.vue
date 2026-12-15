@@ -99,11 +99,13 @@ const trustPromptInfo = ref<{
 } | null>(null)
 
 const toastError = ref<string | null>(null)
+const toastErrorTarget = ref<{ projectId: string; environmentId: string } | null>(null)
 const toastSuccess = ref<string | null>(null)
+const toastSuccessTarget = ref<{ projectId: string; environmentId: string } | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.12')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.13')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -120,22 +122,84 @@ let autoUpdateInterval: ReturnType<typeof setInterval> | null = null
 let lastAutoUpdateCheckAt = 0
 let autoUpdateChecking = false
 
-function showSuccessToast(msg: string, durationMs = 4500) {
+function showSuccessToast(
+  msg: string,
+  durationMs = 4500,
+  target: { projectId: string; environmentId: string } | null = null,
+) {
   toastSuccess.value = msg
+  toastSuccessTarget.value = target
   if (toastSuccessTimer) {
     clearTimeout(toastSuccessTimer)
   }
   toastSuccessTimer = setTimeout(() => {
     toastSuccess.value = null
+    toastSuccessTarget.value = null
     toastSuccessTimer = null
   }, durationMs)
 }
 
 function dismissSuccessToast() {
   toastSuccess.value = null
+  toastSuccessTarget.value = null
   if (toastSuccessTimer) {
     clearTimeout(toastSuccessTimer)
     toastSuccessTimer = null
+  }
+}
+
+function showErrorToast(
+  msg: string,
+  target: { projectId: string; environmentId: string } | null = null,
+) {
+  toastError.value = msg
+  toastErrorTarget.value = target
+}
+
+function dismissErrorToast() {
+  toastError.value = null
+  toastErrorTarget.value = null
+}
+
+function isViewingEnvLive(projectId: string, environmentId: string): boolean {
+  return (
+    selectedProjectId.value === projectId &&
+    selectedEnvironmentId.value === environmentId &&
+    (!terminalOverrideEnvId.value || terminalOverrideEnvId.value === environmentId)
+  )
+}
+
+function markEnvSessionRead(envId: string | null | undefined) {
+  if (!envId) return
+  const s = envSessions.value[envId]
+  if (s && s.unreadResult !== null) {
+    s.unreadResult = null
+  }
+}
+
+function normalizeFinishedResult(
+  status: string | null | undefined,
+): 'success' | 'failed' | 'cancelled' {
+  if (status === 'success') return 'success'
+  if (status === 'cancelled') return 'cancelled'
+  return 'failed'
+}
+
+function finalizeEnvSession(
+  session: EnvTaskSession,
+  status: string | null | undefined,
+  exitCode: number | null,
+) {
+  const normalized = normalizeFinishedResult(status)
+  session.running = false
+  session.stopping = false
+  session.status = normalized
+  session.exitCode = exitCode
+  session.finishedAt = Date.now()
+  if (!isViewingEnvLive(session.projectId, session.environmentId)) {
+    session.unreadResult = normalized
+  } else {
+    session.unreadResult = null
   }
 }
 
@@ -219,21 +283,63 @@ const runningSessions = computed<EnvTaskSession[]>(() =>
 )
 
 const runningByProject = computed<Record<string, ProjectRunningSummary>>(() => {
+  const allRelevant = Object.values(envSessions.value).filter(
+    (s) => s.projectId && (s.running || s.unreadResult !== null),
+  )
   const grouped = new Map<string, EnvTaskSession[]>()
-  for (const s of runningSessions.value) {
+  for (const s of allRelevant) {
     const arr = grouped.get(s.projectId) ?? []
     arr.push(s)
     grouped.set(s.projectId, arr)
   }
+  const verbFor = (s: EnvTaskSession) => {
+    const kind = s.taskType === 'build' ? '构建' : s.taskType === 'deploy' ? '部署' : '回滚'
+    if (s.running) return s.stopping ? `${kind}停止中` : `${kind}中`
+    if (s.unreadResult === 'success') return `${kind}完成`
+    if (s.unreadResult === 'cancelled') return `${kind}已停止`
+    return `${kind}失败`
+  }
+
   const out: Record<string, ProjectRunningSummary> = {}
   for (const [projId, list] of grouped.entries()) {
-    const first = list[0]
-    const verb =
-      first.taskType === 'build' ? '构建中' : first.taskType === 'deploy' ? '部署中' : '回滚中'
-    out[projId] = {
-      count: list.length,
-      label: list.length === 1 ? `${first.environmentName} ${verb}` : `${list.length} 个任务运行中`,
-      taskType: first.taskType,
+    const running = list.filter((s) => s.running)
+    const failed = list.filter((s) => !s.running && s.unreadResult === 'failed')
+    const succeeded = list.filter((s) => !s.running && s.unreadResult === 'success')
+    const cancelled = list.filter((s) => !s.running && s.unreadResult === 'cancelled')
+    const tooltip = list.map((s) => `${s.environmentName} ${verbFor(s)}`).join(' · ')
+
+    if (running.length > 0) {
+      out[projId] = {
+        state: 'running',
+        count: running.length,
+        label: running.length > 1 ? `${running.length}任务` : '运行中',
+        tooltip,
+        taskType: running[0].taskType,
+      }
+    } else if (failed.length > 0) {
+      out[projId] = {
+        state: 'failed',
+        count: failed.length,
+        label: failed.length > 1 ? `${failed.length}失败` : '失败',
+        tooltip,
+        taskType: failed[0].taskType,
+      }
+    } else if (succeeded.length > 0) {
+      out[projId] = {
+        state: 'success',
+        count: succeeded.length,
+        label: succeeded.length > 1 ? `${succeeded.length}完成` : '已完成',
+        tooltip,
+        taskType: succeeded[0].taskType,
+      }
+    } else if (cancelled.length > 0) {
+      out[projId] = {
+        state: 'cancelled',
+        count: cancelled.length,
+        label: '已停止',
+        tooltip,
+        taskType: cancelled[0].taskType,
+      }
     }
   }
   return out
@@ -241,10 +347,27 @@ const runningByProject = computed<Record<string, ProjectRunningSummary>>(() => {
 
 const runningByEnv = computed<Record<string, EnvRunningSummary>>(() => {
   const out: Record<string, EnvRunningSummary> = {}
-  for (const s of runningSessions.value) {
-    out[s.environmentId] = {
-      taskType: s.taskType,
-      stopping: s.stopping,
+  for (const s of Object.values(envSessions.value)) {
+    const kind = s.taskType === 'build' ? '构建' : s.taskType === 'deploy' ? '部署' : '回滚'
+    if (s.running) {
+      out[s.environmentId] = {
+        state: 'running',
+        taskType: s.taskType,
+        stopping: s.stopping,
+        label: s.stopping ? '停止中' : `${kind}中`,
+      }
+    } else if (s.unreadResult) {
+      out[s.environmentId] = {
+        state: s.unreadResult,
+        taskType: s.taskType,
+        stopping: false,
+        label:
+          s.unreadResult === 'success'
+            ? `${kind}完成`
+            : s.unreadResult === 'cancelled'
+              ? '已停止'
+              : `${kind}失败`,
+      }
     }
   }
   return out
@@ -359,10 +482,17 @@ const terminalTabs = computed<TerminalTaskTab[]>(() => {
   const curEnvId = selectedEnvironmentId.value
   const curProj = selectedProject.value
   const curEnv = selectedEnvironment.value
-  const otherRunning = runningSessions.value.filter((s) => s.environmentId !== curEnvId)
 
-  // Keep terminal super clean when no other background tasks are running and no override is active
-  if (otherRunning.length === 0 && !terminalOverrideEnvId.value) {
+  // Other environments that are either still running OR have an unread completion result
+  const otherNotable = Object.values(envSessions.value)
+    .filter((s) => s.environmentId !== curEnvId && (s.running || s.unreadResult !== null))
+    .sort((a, b) => {
+      if (a.running !== b.running) return a.running ? -1 : 1
+      return (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt)
+    })
+
+  // Keep terminal super clean when no other background/unread tasks exist and no override is active
+  if (otherNotable.length === 0 && !terminalOverrideEnvId.value) {
     return []
   }
 
@@ -374,21 +504,31 @@ const terminalTabs = computed<TerminalTaskTab[]>(() => {
       projectId: curProj.id,
       label: `当前 · ${curProj.name}/${curEnv.display_name}`,
       running: curSess?.running ?? false,
+      resultState: curSess?.running
+        ? 'running'
+        : (curSess?.status === 'success' ||
+            curSess?.status === 'failed' ||
+            curSess?.status === 'cancelled'
+            ? curSess.status
+            : null),
       taskType: curSess?.taskType ?? 'build',
       isCurrentEnv: true,
+      dismissible: false,
     })
   }
-  for (const s of otherRunning) {
+  for (const s of otherNotable) {
     tabs.push({
       environmentId: s.environmentId,
       projectId: s.projectId,
       label: `${s.projectName}/${s.environmentName}`,
-      running: true,
+      running: s.running,
+      resultState: s.running ? 'running' : s.unreadResult,
       taskType: s.taskType,
       isCurrentEnv: false,
+      dismissible: !s.running,
     })
   }
-  // If user is peeking at an override session that just finished, keep its tab visible until switched away
+  // If user is peeking at an override session that isn't already listed, keep its tab until dismissed/switched
   if (
     terminalOverrideEnvId.value &&
     terminalOverrideEnvId.value !== curEnvId &&
@@ -401,8 +541,14 @@ const terminalTabs = computed<TerminalTaskTab[]>(() => {
         projectId: s.projectId,
         label: `${s.projectName}/${s.environmentName}`,
         running: s.running,
+        resultState: s.running
+          ? 'running'
+          : s.status === 'success' || s.status === 'failed' || s.status === 'cancelled'
+            ? s.status
+            : null,
         taskType: s.taskType,
         isCurrentEnv: false,
+        dismissible: !s.running,
       })
     }
   }
@@ -467,16 +613,15 @@ onMounted(async () => {
         status: evt.done ? evt.status : null,
         exitCode: evt.done ? evt.exit_code : null,
         startedAt: Date.now(),
+        finishedAt: null,
+        unreadResult: null,
         logs: [],
       }
       envSessions.value[envId] = session
     }
     pushLogToSession(session, evt)
     if (evt.done) {
-      session.running = false
-      session.stopping = false
-      session.status = evt.status
-      session.exitCode = evt.exit_code
+      finalizeEnvSession(session, evt.status, evt.exit_code)
     }
   })
   await Promise.all([
@@ -667,8 +812,14 @@ async function selectProject(projectId: string, preferredEnvId?: string) {
   if (preferredEnvId && envs.some((e) => e.id === preferredEnvId)) {
     selectedEnvironmentId.value = preferredEnvId
   } else {
-    selectedEnvironmentId.value = envs[0]?.id ?? null
+    // Prefer an environment in this project that is running or has an unread completion result
+    const notableEnv =
+      envs.find((e) => envSessions.value[e.id]?.running) ??
+      envs.find((e) => envSessions.value[e.id]?.unreadResult === 'failed') ??
+      envs.find((e) => envSessions.value[e.id]?.unreadResult !== null && envSessions.value[e.id]?.unreadResult !== undefined)
+    selectedEnvironmentId.value = notableEnv?.id ?? envs[0]?.id ?? null
   }
+  markEnvSessionRead(selectedEnvironmentId.value)
   const activeEnv = envs.find((e) => e.id === selectedEnvironmentId.value) ?? null
   syncBranchForEnvironment(proj, activeEnv)
   await refreshCurrentEnvData()
@@ -683,6 +834,7 @@ async function selectEnvironment(envId: string) {
   selectedArtifactId.value = null
   terminalOverrideEnvId.value = null
   historyLogView.value = null
+  markEnvSessionRead(envId)
   const envs = selectedProjectId.value ? (environmentsMap.value[selectedProjectId.value] ?? []) : []
   const env = envs.find((e) => e.id === envId) ?? null
   syncBranchForEnvironment(selectedProject.value, env)
@@ -895,17 +1047,22 @@ async function handleStartBuild() {
     status: null,
     exitCode: null,
     startedAt: Date.now(),
+    finishedAt: null,
+    unreadResult: null,
     logs: [],
   }
   envSessions.value[env.id] = session
 
+  let outcomeStatus: 'success' | 'failed' | 'cancelled' = 'failed'
   try {
     const [, art] = await api.startBuild(proj.id, env.id, branch.name, branch.commit_sha)
-    if (selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id) {
+    outcomeStatus = 'success'
+    const isHere = selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id
+    if (isHere) {
       selectedArtifactId.value = art.id
     }
     const msg = `构建成功：${proj.name} / ${env.display_name} (${art.commit_short_sha})`
-    showSuccessToast(msg)
+    showSuccessToast(msg, isHere ? 4500 : 7000, { projectId: proj.id, environmentId: env.id })
     void api.sendSystemNotification(
       'FE Packing 构建完成',
       `${proj.name} · ${env.display_name} (${art.branch} @ ${art.commit_short_sha})`,
@@ -913,15 +1070,23 @@ async function handleStartBuild() {
   } catch (err) {
     const errText = String(err)
     if (errText.includes('BUILD_CANCELLED')) {
-      showSuccessToast(`已停止构建并自动清理：${proj.name} / ${env.display_name}`, 3500)
+      outcomeStatus = 'cancelled'
+      showSuccessToast(
+        `已停止构建并自动清理：${proj.name} / ${env.display_name}`,
+        4000,
+        { projectId: proj.id, environmentId: env.id },
+      )
     } else {
-      toastError.value = `${proj.name} / ${env.display_name} 构建失败：${errText}`
+      outcomeStatus = 'failed'
+      showErrorToast(`${proj.name} / ${env.display_name} 构建失败：${errText}`, {
+        projectId: proj.id,
+        environmentId: env.id,
+      })
     }
   } finally {
     const s = envSessions.value[env.id]
-    if (s) {
-      s.running = false
-      s.stopping = false
+    if (s && s.running) {
+      finalizeEnvSession(s, outcomeStatus, outcomeStatus === 'success' ? 0 : null)
     }
     if (selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id) {
       await refreshCurrentEnvData()
@@ -954,6 +1119,13 @@ function handleSelectTerminalTab(envId: string) {
     terminalOverrideEnvId.value = null
   } else {
     terminalOverrideEnvId.value = envId
+  }
+}
+
+function handleDismissTerminalTab(envId: string) {
+  markEnvSessionRead(envId)
+  if (terminalOverrideEnvId.value === envId) {
+    terminalOverrideEnvId.value = null
   }
 }
 
@@ -1115,13 +1287,18 @@ async function executeDeploy(art: ArtifactRecord) {
     status: null,
     exitCode: null,
     startedAt: Date.now(),
+    finishedAt: null,
+    unreadResult: null,
     logs: [],
   }
 
+  let outcomeStatus: 'success' | 'failed' = 'failed'
   try {
     const task = await api.startDeploy(env.id, art.id)
+    outcomeStatus = 'success'
+    const isHere = selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id
     const msg = `部署成功：${proj.name} → ${env.display_name} (${art.commit_short_sha})`
-    showSuccessToast(msg)
+    showSuccessToast(msg, isHere ? 4500 : 7000, { projectId: proj.id, environmentId: env.id })
     void api.sendSystemNotification(
       'FE Packing 部署成功',
       `${proj.name} 已发布到 ${env.display_name} (${art.commit_short_sha})`,
@@ -1137,13 +1314,15 @@ async function executeDeploy(art: ArtifactRecord) {
   } catch (err) {
     const s = String(err)
     if (!maybeHandleFingerprintError(s, () => executeDeploy(art))) {
-      toastError.value = s
+      showErrorToast(`${proj.name} → ${env.display_name} 部署失败：${s}`, {
+        projectId: proj.id,
+        environmentId: env.id,
+      })
     }
   } finally {
     const sess = envSessions.value[env.id]
-    if (sess) {
-      sess.running = false
-      sess.stopping = false
+    if (sess && sess.running) {
+      finalizeEnvSession(sess, outcomeStatus, outcomeStatus === 'success' ? 0 : 1)
     }
     if (selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id) {
       await refreshCurrentEnvData()
@@ -1179,13 +1358,18 @@ async function executeRollback() {
     status: null,
     exitCode: null,
     startedAt: Date.now(),
+    finishedAt: null,
+    unreadResult: null,
     logs: [],
   }
 
+  let outcomeStatus: 'success' | 'failed' = 'failed'
   try {
     const task = await api.startRollback(env.id)
+    outcomeStatus = 'success'
+    const isHere = selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id
     const msg = `回滚成功：${proj.name} → ${env.display_name}`
-    showSuccessToast(msg)
+    showSuccessToast(msg, isHere ? 4500 : 7000, { projectId: proj.id, environmentId: env.id })
     void api.sendSystemNotification(
       'FE Packing 回滚完成',
       `${proj.name} · ${env.display_name} 已恢复上一版本`,
@@ -1200,13 +1384,15 @@ async function executeRollback() {
   } catch (err) {
     const s = String(err)
     if (!maybeHandleFingerprintError(s, executeRollback)) {
-      toastError.value = s
+      showErrorToast(`${proj.name} → ${env.display_name} 回滚失败：${s}`, {
+        projectId: proj.id,
+        environmentId: env.id,
+      })
     }
   } finally {
     const sess = envSessions.value[env.id]
-    if (sess) {
-      sess.running = false
-      sess.stopping = false
+    if (sess && sess.running) {
+      finalizeEnvSession(sess, outcomeStatus, outcomeStatus === 'success' ? 0 : 1)
     }
     if (selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id) {
       await refreshCurrentEnvData()
@@ -1301,37 +1487,77 @@ async function handleViewTaskLog(task: TaskRecord) {
     <!-- Error Toast Banner -->
     <div
       v-if="toastError"
-      class="flex items-center justify-between border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"
+      class="flex items-center justify-between gap-3 border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"
     >
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 min-w-0">
         <AlertTriangle class="h-4 w-4 shrink-0" />
-        <span>{{ toastError }}</span>
+        <span class="truncate">{{ toastError }}</span>
       </div>
-      <button
-        type="button"
-        class="text-xs font-medium underline cursor-pointer"
-        @click="toastError = null"
-      >
-        关闭
-      </button>
+      <div class="flex shrink-0 items-center gap-2.5">
+        <button
+          v-if="
+            toastErrorTarget &&
+            (toastErrorTarget.projectId !== selectedProjectId ||
+              toastErrorTarget.environmentId !== selectedEnvironmentId)
+          "
+          type="button"
+          class="rounded bg-red-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-red-700 cursor-pointer"
+          @click="
+            () => {
+              const t = toastErrorTarget
+              dismissErrorToast()
+              if (t) void handleJumpToEnv(t)
+            }
+          "
+        >
+          去查看 →
+        </button>
+        <button
+          type="button"
+          class="text-xs font-medium underline cursor-pointer"
+          @click="dismissErrorToast"
+        >
+          关闭
+        </button>
+      </div>
     </div>
 
     <!-- Success Toast Banner -->
     <div
       v-if="toastSuccess"
-      class="flex items-center justify-between border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800"
+      class="flex items-center justify-between gap-3 border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800"
     >
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 min-w-0">
         <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-600" />
-        <span>{{ toastSuccess }}</span>
+        <span class="truncate">{{ toastSuccess }}</span>
       </div>
-      <button
-        type="button"
-        class="text-xs font-medium underline cursor-pointer"
-        @click="dismissSuccessToast"
-      >
-        关闭
-      </button>
+      <div class="flex shrink-0 items-center gap-2.5">
+        <button
+          v-if="
+            toastSuccessTarget &&
+            (toastSuccessTarget.projectId !== selectedProjectId ||
+              toastSuccessTarget.environmentId !== selectedEnvironmentId)
+          "
+          type="button"
+          class="rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700 cursor-pointer"
+          @click="
+            () => {
+              const t = toastSuccessTarget
+              dismissSuccessToast()
+              if (t) void handleJumpToEnv(t)
+            }
+          "
+        >
+          去查看 →
+        </button>
+        <button
+          type="button"
+          class="text-xs font-medium underline cursor-pointer"
+          @click="dismissSuccessToast"
+        >
+          关闭
+        </button>
+      </div>
     </div>
 
     <!-- Main 3-Pane Workbench Body -->
@@ -1401,6 +1627,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @cancel-build="handleCancelCurrentEnvBuild"
         @cancel-terminal-build="handleCancelTerminalBuild"
         @select-terminal-tab="handleSelectTerminalTab"
+        @dismiss-terminal-tab="handleDismissTerminalTab"
         @jump-to-env="handleJumpToEnv"
         @select-artifact="(id) => (selectedArtifactId = id)"
         @inspect-remote="handleInspectRemote"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { FolderOpen, GitBranch, HardDrive, Layers, Loader2, Settings2, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
+import { CheckCircle2, FolderOpen, GitBranch, HardDrive, Layers, Loader2, Settings2, RefreshCw, ShieldAlert, Trash2, XCircle } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
@@ -36,13 +36,6 @@ function effectiveBranch(env: EnvironmentRecord): string {
 function serverName(serverId: string | null): string {
   if (!serverId) return '未绑定服务器'
   return props.servers.find((s) => s.id === serverId)?.name ?? '未知服务器'
-}
-
-function runningLabel(info: EnvRunningSummary): string {
-  if (info.stopping) return '停止中'
-  if (info.taskType === 'build') return '构建中'
-  if (info.taskType === 'deploy') return '部署中'
-  return '回滚中'
 }
 </script>
 
@@ -143,10 +136,21 @@ function runningLabel(info: EnvRunningSummary): string {
               </div>
               <span
                 v-if="runningByEnv?.[env.id]"
-                class="inline-flex shrink-0 items-center gap-0.5 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  runningByEnv[env.id].state === 'running'
+                    ? 'bg-primary text-primary-foreground'
+                    : runningByEnv[env.id].state === 'success'
+                      ? 'bg-emerald-600 text-white'
+                      : runningByEnv[env.id].state === 'failed'
+                        ? 'bg-red-600 text-white'
+                        : 'bg-amber-500 text-white'
+                "
               >
-                <Loader2 class="h-2.5 w-2.5 animate-spin" />
-                <span>{{ runningLabel(runningByEnv[env.id]) }}</span>
+                <Loader2 v-if="runningByEnv[env.id].state === 'running'" class="h-2.5 w-2.5 animate-spin" />
+                <CheckCircle2 v-else-if="runningByEnv[env.id].state === 'success'" class="h-2.5 w-2.5" />
+                <XCircle v-else-if="runningByEnv[env.id].state === 'failed'" class="h-2.5 w-2.5" />
+                <span>{{ runningByEnv[env.id].label }}</span>
               </span>
             </div>
             <div class="mt-1 flex flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">

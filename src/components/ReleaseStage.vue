@@ -87,6 +87,7 @@ const emit = defineEmits<{
   (e: 'cancel-build'): void
   (e: 'cancel-terminal-build'): void
   (e: 'select-terminal-tab', envId: string): void
+  (e: 'dismiss-terminal-tab', envId: string): void
   (e: 'jump-to-env', target: { projectId: string; environmentId: string }): void
   (e: 'select-artifact', artifactId: string): void
   (e: 'inspect-remote'): void
@@ -1006,6 +1007,7 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
           @clear="emit('clear-logs')"
           @stop="emit('cancel-terminal-build')"
           @select-tab="(envId) => emit('select-terminal-tab', envId)"
+          @dismiss-tab="(envId) => emit('dismiss-terminal-tab', envId)"
           @jump-to-env="(target) => emit('jump-to-env', target)"
         />
       </div>
@@ -1099,6 +1101,7 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
           @clear="emit('clear-logs')"
           @stop="emit('cancel-terminal-build')"
           @select-tab="(envId) => emit('select-terminal-tab', envId)"
+          @dismiss-tab="(envId) => emit('dismiss-terminal-tab', envId)"
           @jump-to-env="(target) => emit('jump-to-env', target)"
         />
       </div>

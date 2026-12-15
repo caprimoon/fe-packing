@@ -285,6 +285,8 @@ export interface TaskLogEvent {
 
 export type ActiveTaskKind = 'build' | 'deploy' | 'rollback'
 
+export type TaskResultState = 'running' | 'success' | 'failed' | 'cancelled'
+
 export interface EnvTaskSession {
   environmentId: string
   projectId: string
@@ -297,6 +299,8 @@ export interface EnvTaskSession {
   status: string | null
   exitCode: number | null
   startedAt: number
+  finishedAt?: number | null
+  unreadResult: 'success' | 'failed' | 'cancelled' | null
   logs: TaskLogEvent[]
   isHistoryView?: boolean
 }
@@ -306,19 +310,25 @@ export interface TerminalTaskTab {
   projectId: string
   label: string
   running: boolean
+  resultState: TaskResultState | null
   taskType: ActiveTaskKind
   isCurrentEnv: boolean
+  dismissible: boolean
 }
 
 export interface ProjectRunningSummary {
+  state: TaskResultState
   count: number
   label: string
+  tooltip: string
   taskType: ActiveTaskKind
 }
 
 export interface EnvRunningSummary {
+  state: TaskResultState
   taskType: ActiveTaskKind
   stopping: boolean
+  label: string
 }
 
 export interface ConnectionTestResult {

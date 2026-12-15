@@ -13,6 +13,7 @@ import {
   Terminal,
   Trash2,
   Check,
+  X,
 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import type { TaskLogEvent, TerminalTaskTab } from '@/types/ipc'
@@ -34,6 +35,7 @@ const emit = defineEmits<{
   (e: 'clear'): void
   (e: 'stop'): void
   (e: 'select-tab', envId: string): void
+  (e: 'dismiss-tab', envId: string): void
   (e: 'jump-to-env', target: { projectId: string; environmentId: string }): void
 }>()
 
@@ -91,29 +93,56 @@ async function copyAll() {
 
 <template>
   <section class="flex flex-col overflow-hidden rounded-lg border border-terminal-border bg-terminal-bg text-terminal-fg shadow-2xs">
-    <!-- Multi-task Tab Strip (auto-shown when background tasks are running in other environments) -->
+    <!-- Multi-task Tab Strip (auto-shown when background/unread tasks exist in other environments) -->
     <div
       v-if="tabs && tabs.length > 0"
       class="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-terminal-border bg-slate-950/60 px-2 pt-1.5"
     >
-      <button
+      <div
         v-for="tab in tabs"
         :key="tab.environmentId"
-        type="button"
+        role="button"
+        tabindex="0"
         class="inline-flex items-center gap-1.5 rounded-t border-x border-t px-2.5 py-1 text-[11px] transition-colors cursor-pointer"
         :class="
           tab.environmentId === activeTabEnvId
             ? 'border-slate-700 bg-terminal-bg text-slate-100 font-medium -mb-px'
-            : 'border-transparent text-slate-400 hover:bg-slate-900/60 hover:text-slate-200'
+            : tab.resultState === 'success'
+              ? 'border-transparent text-emerald-300 hover:bg-slate-900/60 hover:text-emerald-200'
+              : tab.resultState === 'failed'
+                ? 'border-transparent text-red-300 hover:bg-slate-900/60 hover:text-red-200'
+                : 'border-transparent text-slate-400 hover:bg-slate-900/60 hover:text-slate-200'
         "
         @click="emit('select-tab', tab.environmentId)"
+        @keydown.enter.prevent="emit('select-tab', tab.environmentId)"
       >
         <span
-          v-if="tab.running"
+          v-if="tab.resultState === 'running'"
           class="h-1.5 w-1.5 rounded-full bg-blue-400 animate-pulse shrink-0"
         />
+        <Check
+          v-else-if="tab.resultState === 'success'"
+          class="h-3 w-3 text-emerald-400 shrink-0"
+        />
+        <X
+          v-else-if="tab.resultState === 'failed'"
+          class="h-3 w-3 text-red-400 shrink-0"
+        />
+        <span
+          v-else-if="tab.resultState === 'cancelled'"
+          class="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0"
+        />
         <span>{{ tab.label }}</span>
-      </button>
+        <button
+          v-if="tab.dismissible"
+          type="button"
+          class="ml-0.5 rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200 cursor-pointer"
+          title="关闭此任务提醒标签"
+          @click.stop="emit('dismiss-tab', tab.environmentId)"
+        >
+          <X class="h-2.5 w-2.5" />
+        </button>
+      </div>
     </div>
 
     <!-- Header bar -->

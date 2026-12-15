@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Check, CheckSquare, FolderGit2, Loader2, Pin, Plus, Trash2 } from 'lucide-vue-next'
+import { Check, CheckCircle2, CheckSquare, FolderGit2, Loader2, Pin, Plus, Trash2, XCircle } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Checkbox from '@/components/ui/Checkbox.vue'
@@ -233,11 +233,22 @@ const projectSections = computed(() => {
               </div>
               <span
                 v-if="runningByProject?.[p.id]"
-                class="inline-flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1 py-0.5 text-[10px] font-medium text-primary border border-primary/30"
-                :title="runningByProject[p.id].label"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium border"
+                :class="
+                  runningByProject[p.id].state === 'running'
+                    ? 'bg-primary/15 text-primary border-primary/30'
+                    : runningByProject[p.id].state === 'success'
+                      ? 'bg-emerald-500/15 text-emerald-700 border-emerald-400/60'
+                      : runningByProject[p.id].state === 'failed'
+                        ? 'bg-red-500/15 text-red-700 border-red-400/60'
+                        : 'bg-amber-500/15 text-amber-800 border-amber-400/60'
+                "
+                :title="runningByProject[p.id].tooltip"
               >
-                <Loader2 class="h-2.5 w-2.5 animate-spin" />
-                <span class="max-w-14 truncate">{{ runningByProject[p.id].count > 1 ? `${runningByProject[p.id].count}任务` : '运行中' }}</span>
+                <Loader2 v-if="runningByProject[p.id].state === 'running'" class="h-2.5 w-2.5 animate-spin" />
+                <CheckCircle2 v-else-if="runningByProject[p.id].state === 'success'" class="h-2.5 w-2.5" />
+                <XCircle v-else-if="runningByProject[p.id].state === 'failed'" class="h-2.5 w-2.5" />
+                <span class="max-w-14 truncate">{{ runningByProject[p.id].label }}</span>
               </span>
             </div>
             <div
