@@ -275,7 +275,7 @@ export interface TaskRecord {
 export interface TaskLogEvent {
   task_id: string
   environment_id: string
-  stream: 'system' | 'warn' | 'stdout' | 'stderr' | string
+  stream: 'system' | 'success' | 'warn' | 'stdout' | 'stderr' | string
   line: string
   timestamp: string
   done: boolean

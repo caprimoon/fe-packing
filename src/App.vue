@@ -54,6 +54,8 @@ const inspectingRemote = ref(false)
 const comparingDiff = ref(false)
 const taskRunning = ref(false)
 const activeTaskType = ref<'build' | 'deploy' | 'rollback' | null>(null)
+const buildingProjectId = ref<string | null>(null)
+const stoppingBuild = ref(false)
 
 const logs = ref<TaskLogEvent[]>([])
 const activeTaskLabel = ref<string | null>(null)
@@ -95,7 +97,7 @@ const toastSuccess = ref<string | null>(null)
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.10')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.11')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -131,7 +133,11 @@ function dismissSuccessToast() {
   }
 }
 
-function appendSystemLog(environmentId: string, stream: 'system' | 'stderr', line: string) {
+function appendSystemLog(
+  environmentId: string,
+  stream: 'system' | 'success' | 'warn' | 'stderr',
+  line: string,
+) {
   logs.value.push({
     task_id: 'wecom-notify',
     environment_id: environmentId,
@@ -161,7 +167,7 @@ async function notifyWecomAfterTask(params: {
       durationMs: params.durationMs ?? null,
     })
     if (res.sent) {
-      appendSystemLog(params.environmentId, 'system', `[企微通知] ${res.message}`)
+      appendSystemLog(params.environmentId, 'success', `✓ [企微通知] ${res.message}`)
       showSuccessToast(`${params.baseSuccessMsg} · 已推送企微通知`)
     } else if (res.skipped && res.message) {
       appendSystemLog(params.environmentId, 'system', `[企微通知] ${res.message}`)
@@ -623,17 +629,20 @@ function openEditEnv(env: EnvironmentRecord) {
 
 async function handleStartBuild() {
   if (!selectedProject.value || !selectedEnvironment.value || !selectedBranch.value) return
+  const targetProjectId = selectedProject.value.id
   toastError.value = null
   logs.value = []
   activeTaskLabel.value = `BUILD · ${selectedProject.value.name} (${selectedEnvironment.value.script_name}) @ ${selectedBranch.value.name} (${selectedBranch.value.short_sha})`
   taskRunning.value = true
   activeTaskType.value = 'build'
+  buildingProjectId.value = targetProjectId
+  stoppingBuild.value = false
   lastTaskStatus.value = null
   lastTaskExitCode.value = null
 
   try {
     const [, art] = await api.startBuild(
-      selectedProject.value.id,
+      targetProjectId,
       selectedEnvironment.value.id,
       selectedBranch.value.name,
       selectedBranch.value.commit_sha,
@@ -646,11 +655,30 @@ async function handleStartBuild() {
       `${selectedProject.value.name} · ${selectedEnvironment.value.display_name} (${art.branch} @ ${art.commit_short_sha})`,
     )
   } catch (err) {
-    toastError.value = String(err)
+    const errText = String(err)
+    if (errText.includes('BUILD_CANCELLED')) {
+      showSuccessToast('已停止构建并自动清理本次构建产物', 3500)
+    } else {
+      toastError.value = errText
+    }
   } finally {
     taskRunning.value = false
     activeTaskType.value = null
+    buildingProjectId.value = null
+    stoppingBuild.value = false
     await refreshCurrentEnvData()
+  }
+}
+
+async function handleCancelBuild() {
+  const targetProjectId = buildingProjectId.value ?? selectedProject.value?.id
+  if (!targetProjectId || stoppingBuild.value) return
+  stoppingBuild.value = true
+  try {
+    await api.cancelBuild(targetProjectId)
+  } catch (err) {
+    toastError.value = `停止构建失败：${String(err)}`
+    stoppingBuild.value = false
   }
 }
 
@@ -856,11 +884,13 @@ async function handleViewTaskLog(task: TaskRecord) {
       environment_id: task.environment_id,
       stream: line.includes('[stderr]')
         ? 'stderr'
-        : line.includes('[warn]')
-          ? 'warn'
-          : line.includes('[stdout]')
-            ? 'stdout'
-            : 'system',
+        : line.includes('[success]')
+          ? 'success'
+          : line.includes('[warn]')
+            ? 'warn'
+            : line.includes('[stdout]')
+              ? 'stdout'
+              : 'system',
       line,
       timestamp: task.started_at,
       done: false,
@@ -992,6 +1022,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         :tasks="tasks"
         :busy="taskRunning"
         :active-task-type="activeTaskType"
+        :stopping-build="stoppingBuild"
         :inspecting-remote="inspectingRemote"
         :comparing-diff="comparingDiff"
         :logs="logs"
@@ -1005,6 +1036,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @refresh-branches="handleRefreshBranches"
         @pull-branch="handleSyncBranchRequest"
         @start-build="handleStartBuild"
+        @cancel-build="handleCancelBuild"
         @select-artifact="(id) => (selectedArtifactId = id)"
         @inspect-remote="handleInspectRemote"
         @request-deploy="requestDeploy"

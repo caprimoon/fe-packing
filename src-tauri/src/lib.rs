@@ -13,16 +13,60 @@ pub mod storage;
 pub mod updater;
 pub mod validators;
 
+use crate::builder::BuildCancelRegistry;
 use crate::commands::AppState;
 use crate::db::Database;
 use crate::locks::TaskLocks;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
+
+struct TrayExitFlag(AtomicBool);
+
+impl TrayExitFlag {
+    fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn allow_exit(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn is_exit_allowed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn show_and_focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let win = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next());
+    if let Some(window) = win {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_and_focus_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .manage(TrayExitFlag::new())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let allow_exit = window.app_handle().state::<TrayExitFlag>().is_exit_allowed();
+                if !allow_exit {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -79,7 +123,48 @@ pub fn run() {
                 logs_dir,
                 operator,
                 wecom_capture_cancel: Arc::new(Mutex::new(None)),
+                build_cancels: BuildCancelRegistry::default(),
             });
+
+            let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+            let sep_item = PredefinedMenuItem::separator(app)?;
+            let quit_item =
+                MenuItem::with_id(app, "tray_quit", "退出 FE Packing", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &sep_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("FE Packing — 前端发布工作台")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray_show" => show_and_focus_main_window(app),
+                    "tray_quit" => {
+                        app.state::<AppState>().build_cancels.cancel_all();
+                        app.state::<TrayExitFlag>().allow_exit();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_and_focus_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -117,6 +202,7 @@ pub fn run() {
             commands::cancel_wecom_chat_capture,
             commands::notify_wecom_task_result,
             commands::start_build,
+            commands::cancel_build,
             commands::list_artifacts,
             commands::read_artifact_manifest,
             commands::inspect_remote_state,

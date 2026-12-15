@@ -8,6 +8,7 @@ import {
   Pause,
   Play,
   Search,
+  Square,
   Terminal,
   Trash2,
   Check,
@@ -19,12 +20,15 @@ const props = defineProps<{
   logs: TaskLogEvent[]
   activeTaskLabel: string | null
   running: boolean
+  canStop?: boolean
+  stopping?: boolean
   lastStatus: string | null
   lastExitCode: number | null
 }>()
 
 const emit = defineEmits<{
   (e: 'clear'): void
+  (e: 'stop'): void
 }>()
 
 const collapsed = ref(false)
@@ -111,6 +115,13 @@ async function copyAll() {
           完成 (code {{ lastExitCode ?? 0 }})
         </Badge>
         <Badge
+          v-else-if="lastStatus === 'cancelled'"
+          variant="warning"
+          class="shrink-0 bg-amber-500/20 text-amber-300 border-amber-500/30"
+        >
+          已停止
+        </Badge>
+        <Badge
           v-else-if="lastStatus === 'failed'"
           variant="destructive"
           class="shrink-0 bg-red-500/20 text-red-300 border-red-500/30"
@@ -120,6 +131,18 @@ async function copyAll() {
       </div>
 
       <div class="flex shrink-0 items-center gap-1.5">
+        <button
+          v-if="running && canStop"
+          type="button"
+          :disabled="stopping"
+          class="flex h-6 items-center gap-1 rounded border border-red-500/50 bg-red-500/20 px-2 text-[11px] font-medium text-red-200 hover:bg-red-500/30 disabled:opacity-60 cursor-pointer"
+          title="停止当前构建并自动清理本次构建产物"
+          @click="emit('stop')"
+        >
+          <Loader2 v-if="stopping" class="h-3 w-3 animate-spin" />
+          <Square v-else class="h-3 w-3 fill-current" />
+          <span>{{ stopping ? '停止中...' : '停止构建' }}</span>
+        </button>
         <div class="relative flex items-center">
           <Search class="pointer-events-none absolute left-2 h-3 w-3 text-slate-500" />
           <input
@@ -176,6 +199,9 @@ async function copyAll() {
         v-for="(entry, idx) in filteredLogs"
         :key="idx"
         class="flex gap-2 whitespace-pre-wrap break-all hover:bg-white/[0.03] px-1 rounded"
+        :class="{
+          'bg-emerald-500/10': entry.stream === 'success',
+        }"
       >
         <span class="shrink-0 select-none text-[10px] text-slate-500">
           {{ entry.timestamp.slice(11, 19) }}
@@ -183,6 +209,7 @@ async function copyAll() {
         <span
           :class="{
             'text-sky-300': entry.stream === 'system',
+            'text-emerald-400 font-medium': entry.stream === 'success',
             'text-amber-300 font-medium': entry.stream === 'warn',
             'text-red-400': entry.stream === 'stderr',
             'text-slate-200': entry.stream === 'stdout',

@@ -1,4 +1,6 @@
-use crate::builder::{run_build_task, BuildPaths, FileAndCallbackLogSink, LogSink};
+use crate::builder::{
+    run_build_task, BuildCancelRegistry, BuildPaths, FileAndCallbackLogSink, LogSink,
+};
 use crate::db::{is_unbound_repo_path, Database};
 use crate::deployer::{
     diff_artifact_with_remote, inspect_remote_environment, run_deploy_task, run_rollback_task,
@@ -45,6 +47,7 @@ pub struct AppState {
     pub logs_dir: PathBuf,
     pub operator: String,
     pub wecom_capture_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    pub build_cancels: BuildCancelRegistry,
 }
 
 #[tauri::command]
@@ -766,6 +769,7 @@ pub async fn start_build(
 
     let db = Arc::clone(&state.db);
     let locks = state.locks.clone();
+    let build_cancels = state.build_cancels.clone();
     let paths = BuildPaths {
         worktrees_dir: state.worktrees_dir.clone(),
         artifacts_dir: state.artifacts_dir.clone(),
@@ -774,6 +778,22 @@ pub async fn start_build(
     let operator = state.operator.clone();
 
     tokio::task::spawn_blocking(move || {
+        struct CancelRegistrationGuard {
+            registry: BuildCancelRegistry,
+            project_id: String,
+        }
+        impl Drop for CancelRegistrationGuard {
+            fn drop(&mut self) {
+                self.registry.unregister(&self.project_id);
+            }
+        }
+
+        let cancel_token = build_cancels.register(&project_id);
+        let _cancel_guard = CancelRegistrationGuard {
+            registry: build_cancels,
+            project_id: project_id.clone(),
+        };
+
         let env_id_for_sink = environment_id.clone();
         run_build_task(
             &db,
@@ -784,6 +804,7 @@ pub async fn start_build(
             &branch_name,
             &commit_sha,
             &operator,
+            Some(cancel_token),
             move |task_id, log_path| {
                 let app_handle = app.clone();
                 let sink = FileAndCallbackLogSink::new(
@@ -800,6 +821,11 @@ pub async fn start_build(
     })
     .await
     .map_err(|e| AppError::Build(format!("构建任务线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn cancel_build(state: State<'_, AppState>, project_id: String) -> AppResult<bool> {
+    Ok(state.build_cancels.cancel(&project_id))
 }
 
 #[tauri::command]

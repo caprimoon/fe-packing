@@ -21,6 +21,7 @@ import {
   Server,
   Settings2,
   ShieldAlert,
+  Square,
   Trash2,
   AlertTriangle,
   Wifi,
@@ -56,6 +57,7 @@ const props = defineProps<{
   tasks: TaskRecord[]
   busy: boolean
   activeTaskType: 'build' | 'deploy' | 'rollback' | null
+  stoppingBuild?: boolean
   inspectingRemote: boolean
   comparingDiff?: boolean
   logs: TaskLogEvent[]
@@ -72,6 +74,7 @@ const emit = defineEmits<{
   (e: 'refresh-branches'): void
   (e: 'pull-branch'): void
   (e: 'start-build'): void
+  (e: 'cancel-build'): void
   (e: 'select-artifact', artifactId: string): void
   (e: 'inspect-remote'): void
   (e: 'request-deploy', artifact: ArtifactRecord): void
@@ -540,15 +543,27 @@ const canRollback = computed(() => {
                   在临时 git worktree 按精确 Commit SHA 打包，绝不修改业务仓库工作区
                 </p>
               </div>
-              <Button
-                variant="default"
-                :disabled="busy || isProjectUnbound || !branch"
-                @click="emit('start-build')"
-              >
-                <Loader2 v-if="isBuilding" class="h-3.5 w-3.5 animate-spin" />
-                <Hammer v-else class="h-3.5 w-3.5" />
-                <span>{{ isBuilding ? '构建中...' : '开始构建' }}</span>
-              </Button>
+              <div class="flex items-center gap-2">
+                <Button
+                  v-if="isBuilding"
+                  variant="destructive"
+                  :disabled="stoppingBuild"
+                  @click="emit('cancel-build')"
+                >
+                  <Loader2 v-if="stoppingBuild" class="h-3.5 w-3.5 animate-spin" />
+                  <Square v-else class="h-3.5 w-3.5 fill-current" />
+                  <span>{{ stoppingBuild ? '停止中...' : '停止构建' }}</span>
+                </Button>
+                <Button
+                  v-else
+                  variant="default"
+                  :disabled="busy || isProjectUnbound || !branch"
+                  @click="emit('start-build')"
+                >
+                  <Hammer class="h-3.5 w-3.5" />
+                  <span>开始构建</span>
+                </Button>
+              </div>
             </div>
 
             <!-- Warning banner when local/remote branch is out of sync -->
@@ -902,9 +917,12 @@ const canRollback = computed(() => {
           :logs="logs"
           :active-task-label="activeTaskLabel"
           :running="busy"
+          :can-stop="isBuilding"
+          :stopping="stoppingBuild"
           :last-status="lastTaskStatus"
           :last-exit-code="lastTaskExitCode"
           @clear="emit('clear-logs')"
+          @stop="emit('cancel-build')"
         />
       </div>
 
@@ -939,10 +957,12 @@ const canRollback = computed(() => {
                         ? 'success'
                         : t.status === 'failed'
                           ? 'destructive'
-                          : 'default'
+                          : t.status === 'cancelled'
+                            ? 'warning'
+                            : 'default'
                     "
                   >
-                    {{ t.status }}
+                    {{ t.status === 'cancelled' ? '已停止' : t.status }}
                   </Badge>
                 </td>
                 <td class="px-3.5 py-2.5 font-mono text-[11px]">
@@ -985,9 +1005,12 @@ const canRollback = computed(() => {
           :logs="logs"
           :active-task-label="activeTaskLabel"
           :running="busy"
+          :can-stop="isBuilding"
+          :stopping="stoppingBuild"
           :last-status="lastTaskStatus"
           :last-exit-code="lastTaskExitCode"
           @clear="emit('clear-logs')"
+          @stop="emit('cancel-build')"
         />
       </div>
     </div>

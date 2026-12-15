@@ -12,13 +12,14 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -27,6 +28,202 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub const BUILD_CANCELLED_CODE: &str = "BUILD_CANCELLED";
+
+#[derive(Clone, Default)]
+pub struct BuildCancelToken {
+    cancelled: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl BuildCancelToken {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_active_pid(&self, pid: Option<u32>) {
+        if let Ok(mut guard) = self.active_pid.lock() {
+            *guard = pid;
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pid = self.active_pid.lock().ok().and_then(|g| *g);
+        if let Some(pid) = pid {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct BuildCancelRegistry {
+    tokens: Arc<Mutex<HashMap<String, BuildCancelToken>>>,
+}
+
+impl BuildCancelRegistry {
+    pub fn register(&self, project_id: &str) -> BuildCancelToken {
+        let token = BuildCancelToken::default();
+        if let Ok(mut map) = self.tokens.lock() {
+            map.insert(project_id.to_string(), token.clone());
+        }
+        token
+    }
+
+    pub fn unregister(&self, project_id: &str) {
+        if let Ok(mut map) = self.tokens.lock() {
+            map.remove(project_id);
+        }
+    }
+
+    pub fn cancel(&self, project_id: &str) -> bool {
+        let token = self
+            .tokens
+            .lock()
+            .ok()
+            .and_then(|map| map.get(project_id).cloned());
+        if let Some(t) = token {
+            t.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        let all: Vec<BuildCancelToken> = self
+            .tokens
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        for t in all {
+            t.cancel();
+        }
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+struct ActivePidGuard<'a> {
+    token: &'a BuildCancelToken,
+}
+
+impl Drop for ActivePidGuard<'_> {
+    fn drop(&mut self) {
+        self.token.set_active_pid(None);
+    }
+}
+
+#[derive(Default)]
+struct BuildCleanupState {
+    wt_dir: Option<PathBuf>,
+    out_dir_rel: String,
+    installing_deps: bool,
+    partial_bundle_dir: Option<PathBuf>,
+}
+
+fn remove_dir_all_with_retry(path: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        if !path.exists() {
+            return Ok(());
+        }
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_dir_all failed")))
+}
+
+fn cleanup_cancelled_build<S: LogSink>(state: &BuildCleanupState, sink: &S) {
+    if let Some(ref bundle_dir) = state.partial_bundle_dir {
+        if bundle_dir.exists() {
+            match remove_dir_all_with_retry(bundle_dir) {
+                Ok(()) => sink.log(
+                    "warn",
+                    &format!("已清理未完成的产物归档目录: {}", bundle_dir.display()),
+                ),
+                Err(e) => sink.log(
+                    "stderr",
+                    &format!("清理产物归档目录失败 ({}): {e}", bundle_dir.display()),
+                ),
+            }
+        }
+    }
+
+    if let Some(ref wt_dir) = state.wt_dir {
+        if !state.out_dir_rel.is_empty() {
+            let out_path = wt_dir.join(&state.out_dir_rel);
+            if out_path.exists() {
+                match remove_dir_all_with_retry(&out_path) {
+                    Ok(()) => sink.log(
+                        "warn",
+                        &format!("已清理本次构建输出目录: {}/", state.out_dir_rel),
+                    ),
+                    Err(e) => sink.log(
+                        "stderr",
+                        &format!("清理输出目录 `{}` 失败: {e}", out_path.display()),
+                    ),
+                }
+            }
+        }
+
+        if state.installing_deps {
+            let marker = wt_dir.join(".fe-packing-lockhash");
+            if marker.exists() {
+                let _ = std::fs::remove_file(&marker);
+                sink.log("warn", "已清除依赖校验标记，下次构建将重新校验并安装依赖");
+            }
+        }
+
+        // Revert any dirty tracked files (e.g. fallback-modified lockfile) and remove untracked build temp files
+        let run_clean_git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(wt_dir)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.status();
+        };
+        run_clean_git(&["checkout", "--", "."]);
+        run_clean_git(&[
+            "clean",
+            "-fd",
+            "-e",
+            "node_modules",
+            "-e",
+            ".fe-packing-lockhash",
+        ]);
+        sink.log("warn", "已清理隔离工作树中的临时构建文件");
+    }
+}
 
 pub trait LogSink: Send + Sync {
     fn log(&self, stream: &str, line: &str);
@@ -80,11 +277,32 @@ impl<F: Fn(TaskLogEvent) + Send + Sync> LogSink for FileAndCallbackLogSink<F> {
 
     fn finish(&self, status: &str, exit_code: Option<i32>) {
         let ts = Utc::now().to_rfc3339();
+        let (stream, line) = match status {
+            "success" => (
+                "success",
+                format!("✓ 任务成功结束: status={status}, exit_code={exit_code:?}"),
+            ),
+            "failed" => (
+                "stderr",
+                format!("✗ 任务失败结束: status={status}, exit_code={exit_code:?}"),
+            ),
+            "cancelled" => (
+                "warn",
+                "⊘ 构建已手动停止并完成清理 (status=cancelled)".to_string(),
+            ),
+            _ => (
+                "system",
+                format!("任务结束: status={status}, exit_code={exit_code:?}"),
+            ),
+        };
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "[{ts}] [{stream}] {line}");
+        }
         (self.callback)(TaskLogEvent {
             task_id: self.task_id.clone(),
             environment_id: self.environment_id.clone(),
-            stream: "system".to_string(),
-            line: format!("任务结束: status={status}, exit_code={exit_code:?}"),
+            stream: stream.to_string(),
+            line,
             timestamp: ts,
             done: true,
             status: Some(status.to_string()),
@@ -99,6 +317,7 @@ pub struct BuildPaths {
     pub logs_dir: PathBuf,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_build_task<S: LogSink + 'static>(
     db: &Database,
     locks: &TaskLocks,
@@ -108,9 +327,11 @@ pub fn run_build_task<S: LogSink + 'static>(
     branch_name: &str,
     commit_sha: &str,
     operator: &str,
+    cancel_token: Option<BuildCancelToken>,
     sink_factory: impl FnOnce(&str, &Path) -> AppResult<Arc<S>>,
 ) -> AppResult<(TaskRecord, ArtifactRecord)> {
     let _guard = locks.acquire_project(project_id)?;
+    let cancel = cancel_token.unwrap_or_default();
 
     let project = db.get_project(project_id)?;
     let env = db.get_environment(environment_id)?;
@@ -161,6 +382,13 @@ pub fn run_build_task<S: LogSink + 'static>(
     let sink = sink_factory(&task_id, &log_path)?;
     let started = Instant::now();
 
+    let mut cleanup_state = BuildCleanupState {
+        wt_dir: None,
+        out_dir_rel: out_dir_rel.clone(),
+        installing_deps: false,
+        partial_bundle_dir: None,
+    };
+
     let result = execute_build_steps(
         db,
         paths,
@@ -174,6 +402,8 @@ pub fn run_build_task<S: LogSink + 'static>(
         &out_dir_rel,
         &safe_branch,
         &commit_meta,
+        &cancel,
+        &mut cleanup_state,
         sink.as_ref(),
     );
 
@@ -217,6 +447,32 @@ pub fn run_build_task<S: LogSink + 'static>(
             Ok((updated_task, artifact))
         }
         Err((exit_code, err)) => {
+            if cancel.is_cancelled() {
+                sink.log(
+                    "warn",
+                    "收到停止构建指令，正在自动清理本次构建产生的临时文件与半成品...",
+                );
+                cleanup_cancelled_build(&cleanup_state, sink.as_ref());
+                let cancel_msg = "用户手动停止构建，已自动清理本次构建产物".to_string();
+                db.finish_task(
+                    &task_id,
+                    "cancelled",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&cancel_msg),
+                    elapsed_ms,
+                )?;
+                sink.finish("cancelled", None);
+                if let Ok(settings) = db.get_app_settings() {
+                    let _ = prune_task_logs(db, &paths.logs_dir, settings.task_log_retention_count);
+                }
+                return Err(AppError::Build(format!(
+                    "{BUILD_CANCELLED_CODE}: {cancel_msg}"
+                )));
+            }
+
             let msg = err.to_string();
             sink.log("stderr", &format!("构建中断: {msg}"));
             db.finish_task(
@@ -238,6 +494,17 @@ pub fn run_build_task<S: LogSink + 'static>(
     }
 }
 
+fn check_cancelled(cancel: &BuildCancelToken) -> Result<(), (Option<i32>, AppError)> {
+    if cancel.is_cancelled() {
+        Err((
+            None,
+            AppError::Build(format!("{BUILD_CANCELLED_CODE}: 用户已手动停止构建")),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_build_steps<S: LogSink>(
     db: &Database,
@@ -252,8 +519,11 @@ fn execute_build_steps<S: LogSink>(
     out_dir_rel: &str,
     branch_name: &str,
     commit_meta: &crate::models::BranchInfo,
+    cancel: &BuildCancelToken,
+    cleanup_state: &mut BuildCleanupState,
     sink: &S,
 ) -> Result<ArtifactRecord, (Option<i32>, AppError)> {
+    check_cancelled(cancel)?;
     sink.log(
         "system",
         &format!(
@@ -271,6 +541,8 @@ fn execute_build_steps<S: LogSink>(
         &paths.worktrees_dir,
     )
     .map_err(|e| (None, e))?;
+    cleanup_state.wt_dir = Some(wt_dir.clone());
+    check_cancelled(cancel)?;
     sink.log(
         "system",
         &format!("隔离工作树就绪: {}", wt_dir.display()),
@@ -364,6 +636,8 @@ fn execute_build_steps<S: LogSink>(
             ),
         );
     } else {
+        check_cancelled(cancel)?;
+        cleanup_state.installing_deps = true;
         let strict_lockfile_install = lock_path.exists();
         let install_args: Vec<&str> = if package_manager == "npm" {
             if strict_lockfile_install {
@@ -389,9 +663,11 @@ fn execute_build_steps<S: LogSink>(
             package_manager,
             &install_args,
             effective_node_opts.as_deref(),
+            cancel,
             sink,
         )
         .map_err(|e| (None, e))?;
+        check_cancelled(cancel)?;
 
         let mut used_fallback = false;
         if code != 0 {
@@ -412,9 +688,11 @@ fn execute_build_steps<S: LogSink>(
                     package_manager,
                     &fb_args,
                     effective_node_opts.as_deref(),
+                    cancel,
                     sink,
                 )
                 .map_err(|e| (None, e))?;
+                check_cancelled(cancel)?;
                 if fb_code != 0 {
                     return Err((
                         Some(fb_code),
@@ -443,8 +721,10 @@ fn execute_build_steps<S: LogSink>(
         };
         std::fs::write(&marker_path, marker_to_write)
             .map_err(|e| (None, AppError::Io(e)))?;
+        cleanup_state.installing_deps = false;
     }
 
+    check_cancelled(cancel)?;
     sink.log(
         "system",
         &format!("执行构建命令: {package_manager} run {script_name}"),
@@ -454,9 +734,11 @@ fn execute_build_steps<S: LogSink>(
         package_manager,
         &["run", script_name],
         effective_node_opts.as_deref(),
+        cancel,
         sink,
     )
     .map_err(|e| (None, e))?;
+    check_cancelled(cancel)?;
     if build_code != 0 {
         return Err((
             Some(build_code),
@@ -485,6 +767,7 @@ fn execute_build_steps<S: LogSink>(
         ));
     }
 
+    check_cancelled(cancel)?;
     sink.log("system", "正在归档构建产物并计算 SHA-256 校验清单...");
     let artifact = archive_build_output(
         paths,
@@ -498,16 +781,20 @@ fn execute_build_steps<S: LogSink>(
         package_manager,
         out_dir_rel,
         &out_path,
+        cancel,
+        cleanup_state,
     )
     .map_err(|e| (Some(build_code), e))?;
 
+    check_cancelled(cancel)?;
     db.insert_artifact(&artifact)
         .map_err(|e| (Some(build_code), e))?;
+    cleanup_state.partial_bundle_dir = None;
 
     sink.log(
-        "system",
+        "success",
         &format!(
-            "产物归档完成: {} 文件，总计 {} 字节 | SHA256={} | {}",
+            "✓ 构建成功 · 产物归档完成: {} 文件，总计 {} 字节 | SHA256={} | {}",
             artifact.file_count,
             artifact.total_bytes,
             &artifact.archive_sha256[..12],
@@ -832,10 +1119,18 @@ fn run_pkg_command<S: LogSink>(
     pkg_mgr: &str,
     args: &[&str],
     effective_node_options: Option<&str>,
+    cancel: &BuildCancelToken,
     sink: &S,
 ) -> AppResult<i32> {
-    let (code, _) =
-        run_pkg_command_internal(cwd, pkg_mgr, args, effective_node_options, sink, false)?;
+    let (code, _) = run_pkg_command_internal(
+        cwd,
+        pkg_mgr,
+        args,
+        effective_node_options,
+        cancel,
+        sink,
+        false,
+    )?;
     Ok(code)
 }
 
@@ -844,9 +1139,18 @@ fn run_pkg_command_with_capture<S: LogSink>(
     pkg_mgr: &str,
     args: &[&str],
     effective_node_options: Option<&str>,
+    cancel: &BuildCancelToken,
     sink: &S,
 ) -> AppResult<(i32, String)> {
-    run_pkg_command_internal(cwd, pkg_mgr, args, effective_node_options, sink, true)
+    run_pkg_command_internal(
+        cwd,
+        pkg_mgr,
+        args,
+        effective_node_options,
+        cancel,
+        sink,
+        true,
+    )
 }
 
 fn run_pkg_command_internal<S: LogSink>(
@@ -854,9 +1158,16 @@ fn run_pkg_command_internal<S: LogSink>(
     pkg_mgr: &str,
     args: &[&str],
     effective_node_options: Option<&str>,
+    cancel: &BuildCancelToken,
     sink: &S,
     capture_output: bool,
 ) -> AppResult<(i32, String)> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Build(format!(
+            "{BUILD_CANCELLED_CODE}: 用户已手动停止构建"
+        )));
+    }
+
     let bin = resolve_pkg_executable(pkg_mgr);
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd)
@@ -872,6 +1183,17 @@ fn run_pkg_command_internal<S: LogSink>(
     let mut child = cmd
         .spawn()
         .map_err(|e| AppError::Build(format!("无法启动 `{bin}`: {e}")))?;
+    let pid = child.id();
+    cancel.set_active_pid(Some(pid));
+    let _pid_guard = ActivePidGuard { token: cancel };
+
+    if cancel.is_cancelled() {
+        kill_process_tree(pid);
+        let _ = child.wait();
+        return Err(AppError::Build(format!(
+            "{BUILD_CANCELLED_CODE}: 用户已手动停止构建"
+        )));
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -931,6 +1253,8 @@ fn archive_build_output(
     package_manager: &str,
     out_dir_rel: &str,
     out_dir: &Path,
+    cancel: &BuildCancelToken,
+    cleanup_state: &mut BuildCleanupState,
 ) -> AppResult<ArtifactRecord> {
     let artifact_id = Uuid::new_v4().to_string();
     let built_at = Utc::now();
@@ -943,6 +1267,7 @@ fn archive_build_output(
         .join(proj_slug)
         .join(env_slug)
         .join(format!("{}_{}_{}", ts_folder, commit_meta.short_sha, &artifact_id[..8]));
+    cleanup_state.partial_bundle_dir = Some(bundle_dir.clone());
     std::fs::create_dir_all(&bundle_dir)?;
 
     let archive_path = bundle_dir.join("payload.tar.gz");
@@ -965,6 +1290,11 @@ fn archive_build_output(
         entries.sort();
 
         for file_path in entries {
+            if cancel.is_cancelled() {
+                return Err(AppError::Build(format!(
+                    "{BUILD_CANCELLED_CODE}: 用户已手动停止构建"
+                )));
+            }
             let rel = file_path
                 .strip_prefix(out_dir)
                 .map_err(|e| AppError::Build(format!("计算产物相对路径失败: {e}")))?;
@@ -1193,6 +1523,7 @@ mod tests {
             "master",
             "master",
             "tester",
+            None,
             |_, _| Ok(VecSink::new()),
         )
         .unwrap();
@@ -1213,6 +1544,7 @@ mod tests {
             "master",
             "master",
             "tester",
+            None,
             |_, _| Ok(VecSink::new()),
         );
         assert!(res.is_err());
@@ -1318,5 +1650,118 @@ npm error `npm ci` can only install packages when your package.json and package-
         assert_ne!(strict1, strict2);
         assert!(strict1.ends_with("|strict"));
         assert!(fb1.ends_with("|fallback"));
+    }
+
+    #[test]
+    fn cancels_running_build_and_cleans_up_partial_output() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("cancel-demo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(
+            repo_dir.join("package.json"),
+            r#"{
+                "name": "cancel-demo",
+                "scripts": {
+                    "build:slow": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/partial.txt','half');console.log('STARTED_SLOW_BUILD');setTimeout(()=>{}, 30000);\""
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("package-lock.json"), "{}").unwrap();
+        init_git_repo(&repo_dir);
+
+        let data_dir = tmp.path().join("app-data");
+        let db = Database::open(&data_dir.join("fe.db")).unwrap();
+        let locks = TaskLocks::default();
+        let paths = BuildPaths {
+            worktrees_dir: data_dir.join("worktrees"),
+            artifacts_dir: data_dir.join("artifacts"),
+            logs_dir: data_dir.join("logs"),
+        };
+
+        let proj = db
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "cancel-demo".into(),
+                repo_path: repo_dir.to_string_lossy().to_string(),
+                remote_name: "origin".into(),
+                package_manager: "npm".into(),
+                detected_package_manager: "npm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![EnvironmentInput {
+                    id: None,
+                    script_name: "build:slow".into(),
+                    display_name: "slow".into(),
+                    is_prod: false,
+                    out_dir: "dist".into(),
+                    default_branch: None,
+                    server_id: None,
+                    remote_dir: None,
+                    health_check_url: None,
+                    enabled: true,
+                    sort_order: 0,
+                }],
+            })
+            .unwrap();
+        let env = db.list_environments(&proj.id).unwrap().pop().unwrap();
+
+        let registry = BuildCancelRegistry::default();
+        let token = registry.register(&proj.id);
+
+        struct CancelOnMarkerSink {
+            registry: BuildCancelRegistry,
+            project_id: String,
+            triggered: AtomicBool,
+        }
+        impl LogSink for CancelOnMarkerSink {
+            fn log(&self, _stream: &str, line: &str) {
+                if line.contains("STARTED_SLOW_BUILD")
+                    && !self.triggered.swap(true, Ordering::SeqCst)
+                {
+                    let reg = self.registry.clone();
+                    let pid = self.project_id.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(120));
+                        reg.cancel(&pid);
+                    });
+                }
+            }
+            fn finish(&self, _status: &str, _exit_code: Option<i32>) {}
+        }
+
+        let reg_for_sink = registry.clone();
+        let proj_id_for_sink = proj.id.clone();
+        let res = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env.id,
+            "master",
+            "master",
+            "tester",
+            Some(token),
+            move |_, _| {
+                Ok(Arc::new(CancelOnMarkerSink {
+                    registry: reg_for_sink,
+                    project_id: proj_id_for_sink,
+                    triggered: AtomicBool::new(false),
+                }))
+            },
+        );
+        registry.unregister(&proj.id);
+
+        let err = res.expect_err("expected cancelled build error");
+        assert!(err.to_string().contains(BUILD_CANCELLED_CODE));
+        assert!(!locks.is_project_busy(&proj.id));
+        assert!(db.list_artifacts(&proj.id, Some(&env.id)).unwrap().is_empty());
+
+        let tasks = db.list_tasks(Some(&proj.id), Some(&env.id)).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "cancelled");
+
+        let wt_dir = paths.worktrees_dir.join(&proj.id);
+        assert!(!wt_dir.join("dist").exists(), "partial dist/ should be cleaned up");
     }
 }

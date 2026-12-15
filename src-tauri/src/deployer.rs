@@ -880,9 +880,9 @@ pub fn execute_deploy_transaction(
     }
 
     sink.log(
-        "system",
+        "success",
         &format!(
-            "步骤 6/6: 部署完成！当前版本 {}（保留 -bak 支持一键回滚）",
+            "✓ 步骤 6/6: 部署成功！当前版本 {}（保留 -bak 支持一键回滚）",
             release.commit_short_sha
         ),
     );
@@ -1054,8 +1054,8 @@ pub fn execute_rollback_transaction(
     }
 
     sink.log(
-        "system",
-        &format!("回滚完成，当前正式版本 SHA={after_sha:?}"),
+        "success",
+        &format!("✓ 回滚成功，当前正式版本 SHA={after_sha:?}"),
     );
     Ok((before_sha, after_sha))
 }

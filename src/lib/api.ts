@@ -141,6 +141,7 @@ export const api = {
       branchName,
       commitSha,
     }),
+  cancelBuild: (projectId: string) => invoke<boolean>('cancel_build', { projectId }),
   listArtifacts: (projectId: string, environmentId?: string | null) =>
     invoke<ArtifactRecord[]>('list_artifacts', {
       projectId,
