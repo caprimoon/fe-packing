@@ -1,11 +1,262 @@
 use crate::db::{is_unbound_repo_path, Database};
 use crate::error::{AppError, AppResult};
-use crate::git_ops::prune_worktrees;
+use crate::git_ops::{prune_worktrees, repair_worktree};
 use crate::locks::TaskLocks;
-use crate::models::{ProjectRecord, SingleWorktreeCleanupResult, StorageStats, WorktreeCacheEntry};
+use crate::models::{
+    ProjectRecord, SingleWorktreeCleanupResult, StorageStats, WorktreeCacheEntry,
+    WorktreeMigrationResult,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
+
+pub const WORKTREES_MARKER_FILE: &str = ".fe-packing-worktrees";
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub fn default_worktrees_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("worktrees")
+}
+
+pub fn resolve_worktrees_dir(data_dir: &Path, custom_dir: &str) -> PathBuf {
+    let trimmed = custom_dir.trim();
+    if trimmed.is_empty() {
+        default_worktrees_dir(data_dir)
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let base = if path.exists() {
+        std::fs::canonicalize(path)
+            .map(strip_windows_verbatim_prefix)
+            .unwrap_or_else(|_| normalize_path_lexical(path))
+    } else {
+        // Canonicalize the nearest existing ancestor so drive/symlink casing matches on Windows
+        let mut tail = Vec::new();
+        let mut cur = path;
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+        if cur.exists() {
+            let mut resolved = std::fs::canonicalize(cur)
+                .map(strip_windows_verbatim_prefix)
+                .unwrap_or_else(|_| normalize_path_lexical(cur));
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            resolved
+        } else {
+            normalize_path_lexical(path)
+        }
+    };
+    normalize_path_lexical(&base)
+}
+
+fn path_compare_parts(path: &Path) -> Vec<String> {
+    normalize_path_for_compare(path)
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().to_string();
+            #[cfg(windows)]
+            {
+                s.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s
+            }
+        })
+        .collect()
+}
+
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    path_compare_parts(a) == path_compare_parts(b)
+}
+
+fn is_same_or_ancestor(ancestor: &Path, candidate: &Path) -> bool {
+    let anc = path_compare_parts(ancestor);
+    let cand = path_compare_parts(candidate);
+    !anc.is_empty() && cand.len() >= anc.len() && cand[..anc.len()] == anc[..]
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn node_modules_has_reparse_or_pnpm(wt_dir: &Path) -> bool {
+    let nm = wt_dir.join("node_modules");
+    if !nm.exists() {
+        return false;
+    }
+    if is_reparse_point(&nm) || nm.join(".pnpm").exists() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(&nm) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        if is_reparse_point(&p) {
+            return true;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('@') && p.is_dir() {
+            if let Ok(scoped_entries) = std::fs::read_dir(&p) {
+                for scoped in scoped_entries.filter_map(Result::ok) {
+                    if is_reparse_point(&scoped.path()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ensure_dir_writable_probe(dir: &Path) -> AppResult<()> {
+    let probe = dir.join(format!(".fe-packing-write-test-{}.tmp", std::process::id()));
+    std::fs::write(&probe, b"ok").map_err(|e| {
+        AppError::Validation(format!(
+            "目标目录 `{}` 不可写，请更换有写入权限的目录：{e}",
+            dir.display()
+        ))
+    })?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+fn write_worktrees_marker(dir: &Path) -> AppResult<()> {
+    let marker = dir.join(WORKTREES_MARKER_FILE);
+    std::fs::write(
+        &marker,
+        b"Managed by FE Packing as isolated git worktrees cache directory.\n",
+    )
+    .map_err(|e| {
+        AppError::Validation(format!(
+            "无法在目标目录 `{}` 写入目录标记：{e}",
+            dir.display()
+        ))
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_top_level: &[&str]) -> AppResult<()> {
+    std::fs::create_dir_all(dst)?;
+    let entries = std::fs::read_dir(src)?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if skip_top_level
+            .iter()
+            .any(|s| name_str.eq_ignore_ascii_case(s))
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        if is_reparse_point(&src_path) {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path, &[])?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_full_worktree_dir(src: &Path, dst: &Path) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(dst)?;
+        let mut cmd = std::process::Command::new("robocopy");
+        cmd.arg(src)
+            .arg(dst)
+            .args([
+                "/E", "/MT:16", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/XJ",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        match cmd.status() {
+            Ok(status) => {
+                // Robocopy exit codes 0..=7 indicate success; >= 8 indicate failure
+                if let Some(code) = status.code() {
+                    if code < 8 {
+                        return Ok(());
+                    }
+                    return Err(AppError::Build(format!(
+                        "复制 Worktree 目录失败（robocopy 退出码 {code}，请检查目标盘空间或文件是否被占用）"
+                    )));
+                }
+            }
+            Err(_) => {
+                // Fallback to Rust copy if robocopy is unavailable
+            }
+        }
+    }
+    copy_dir_recursive(src, dst, &[])
+}
 
 pub fn dir_stats(dir: &Path) -> (usize, u64) {
     if !dir.exists() {
@@ -481,8 +732,12 @@ pub fn compute_storage_stats(
     let updates_dir = data_dir.join("updates");
     let (updates_count, updates_bytes) = dir_stats(&updates_dir);
 
+    let default_wt_dir = default_worktrees_dir(data_dir);
     Ok(StorageStats {
         data_dir: data_dir.to_string_lossy().to_string(),
+        worktrees_dir: worktrees_dir.to_string_lossy().to_string(),
+        default_worktrees_dir: default_wt_dir.to_string_lossy().to_string(),
+        custom_worktrees_dir: settings.custom_worktrees_dir,
         artifacts_bytes,
         artifacts_count,
         worktrees_bytes,
@@ -498,6 +753,396 @@ pub fn compute_storage_stats(
         detected_node_memory_source: settings.detected_node_memory_source,
         detected_node_options: settings.detected_node_options,
         worktrees,
+    })
+}
+
+enum StagedWorktreeMove {
+    Renamed {
+        src: PathBuf,
+        dst: PathBuf,
+        repo_path: Option<PathBuf>,
+        bytes: u64,
+    },
+    Copied {
+        src: PathBuf,
+        dst: PathBuf,
+        repo_path: Option<PathBuf>,
+        src_bytes: u64,
+        skipped_pnpm_nm: bool,
+    },
+}
+
+fn rollback_staged_moves(staged: Vec<StagedWorktreeMove>) {
+    for item in staged.into_iter().rev() {
+        match item {
+            StagedWorktreeMove::Renamed { src, dst, .. } => {
+                if dst.exists() && !src.exists() {
+                    let _ = std::fs::rename(&dst, &src);
+                }
+            }
+            StagedWorktreeMove::Copied { dst, .. } => {
+                if dst.exists() {
+                    let _ = force_remove_dir_all(&dst);
+                }
+            }
+        }
+    }
+}
+
+pub fn migrate_worktrees_dir(
+    db: &Database,
+    data_dir: &Path,
+    artifacts_dir: &Path,
+    logs_dir: &Path,
+    locks: &TaskLocks,
+    raw_target_dir: &str,
+    migrate_existing: bool,
+) -> AppResult<WorktreeMigrationResult> {
+    let _global_guard = locks.acquire_global()?;
+
+    let default_dir = default_worktrees_dir(data_dir);
+    let current_custom = db.get_custom_worktrees_dir();
+    let old_dir = resolve_worktrees_dir(data_dir, &current_custom);
+
+    let trimmed_target = raw_target_dir.trim();
+    let (new_dir, setting_value, is_default) = if trimmed_target.is_empty() {
+        (default_dir.clone(), String::new(), true)
+    } else {
+        let candidate = PathBuf::from(trimmed_target);
+        if !candidate.is_absolute() {
+            return Err(AppError::Validation(
+                "Worktree 目录必须是绝对路径（例如 D:\\fe-packing-worktrees）".into(),
+            ));
+        }
+        let cleaned = normalize_path_lexical(&candidate);
+        if paths_equal(&cleaned, &default_dir) {
+            (default_dir.clone(), String::new(), true)
+        } else {
+            let saved = cleaned.to_string_lossy().to_string();
+            (cleaned, saved, false)
+        }
+    };
+
+    if paths_equal(&old_dir, &new_dir) {
+        if is_default && !current_custom.is_empty() {
+            db.set_custom_worktrees_dir("")?;
+            return Ok(WorktreeMigrationResult {
+                old_worktrees_dir: old_dir.to_string_lossy().to_string(),
+                new_worktrees_dir: new_dir.to_string_lossy().to_string(),
+                is_default: true,
+                migrated_count: 0,
+                cleaned_count: 0,
+                skipped_pnpm_node_modules_count: 0,
+                migrated_bytes: 0,
+                freed_old_bytes: 0,
+            });
+        }
+        return Err(AppError::Validation(
+            "目标目录与当前 Worktree 目录相同，无需迁移".into(),
+        ));
+    }
+
+    // Safety validations for target directory
+    if new_dir.parent().is_none() {
+        return Err(AppError::Validation(
+            "不能直接将磁盘根目录设为 Worktree 目录，请在盘符下新建子目录（例如 D:\\fe-packing-worktrees）".into(),
+        ));
+    }
+
+    let updates_dir = data_dir.join("updates");
+    if !is_default {
+        if paths_equal(&new_dir, data_dir)
+            || is_same_or_ancestor(&new_dir, data_dir)
+            || is_same_or_ancestor(artifacts_dir, &new_dir)
+            || is_same_or_ancestor(logs_dir, &new_dir)
+            || is_same_or_ancestor(&updates_dir, &new_dir)
+        {
+            return Err(AppError::Validation(
+                "不能使用应用数据根目录或其归档/日志/更新子目录作为 Worktree 目录".into(),
+            ));
+        }
+    }
+
+    if is_same_or_ancestor(&old_dir, &new_dir) || is_same_or_ancestor(&new_dir, &old_dir) {
+        return Err(AppError::Validation(
+            "新旧 Worktree 目录不能存在父子嵌套关系，请选择独立的目录路径".into(),
+        ));
+    }
+
+    let projects = db.list_projects()?;
+    let project_map: HashMap<String, ProjectRecord> = projects
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+
+    for proj in project_map.values() {
+        if is_unbound_repo_path(&proj.repo_path) {
+            continue;
+        }
+        let repo = Path::new(&proj.repo_path);
+        if is_same_or_ancestor(repo, &new_dir) || is_same_or_ancestor(&new_dir, repo) {
+            return Err(AppError::Validation(format!(
+                "目标目录不能与项目「{}」的源码仓库目录重叠（{}），请选择独立缓存目录",
+                proj.name, proj.repo_path
+            )));
+        }
+    }
+
+    let target_existed_before = new_dir.exists();
+    if target_existed_before {
+        if !new_dir.is_dir() {
+            return Err(AppError::Validation(format!(
+                "目标路径 `{}` 已存在且不是文件夹",
+                new_dir.display()
+            )));
+        }
+        let has_marker = new_dir.join(WORKTREES_MARKER_FILE).is_file();
+        if !has_marker && !is_default {
+            let mut has_unrelated = false;
+            if let Ok(entries) = std::fs::read_dir(&new_dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname == WORKTREES_MARKER_FILE {
+                        continue;
+                    }
+                    if !entry.path().is_dir() || !project_map.contains_key(&fname) {
+                        has_unrelated = true;
+                        break;
+                    }
+                }
+            }
+            if has_unrelated {
+                return Err(AppError::Validation(format!(
+                    "目标目录 `{}` 非空且包含其他文件或文件夹，为防止误删数据，请选择空目录或新建子目录（例如 {}\\fe-packing-worktrees）",
+                    new_dir.display(),
+                    new_dir.display().to_string().trim_end_matches(['\\', '/'])
+                )));
+            }
+        }
+    } else {
+        std::fs::create_dir_all(&new_dir).map_err(|e| {
+            AppError::Validation(format!(
+                "无法创建目标目录 `{}`：{e}",
+                new_dir.display()
+            ))
+        })?;
+    }
+
+    if let Err(err) = ensure_dir_writable_probe(&new_dir) {
+        if !target_existed_before {
+            remove_empty_dir_if_empty(&new_dir);
+        }
+        return Err(err);
+    }
+
+    // Collect existing subdirectories in old_dir
+    let mut project_dirs: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut orphan_dirs: Vec<PathBuf> = Vec::new();
+    if old_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(&old_dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let dir_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(proj) = project_map.get(&dir_name) {
+                    let repo = if is_unbound_repo_path(&proj.repo_path) {
+                        None
+                    } else {
+                        Some(PathBuf::from(&proj.repo_path))
+                    };
+                    project_dirs.push((dir_name, p, repo));
+                } else {
+                    orphan_dirs.push(p);
+                }
+            }
+        }
+    }
+
+    // Phase 1: Stage migration into new_dir (rollback everything if any item fails)
+    let mut staged: Vec<StagedWorktreeMove> = Vec::new();
+    if migrate_existing {
+        for (dir_name, src_wt, repo_path) in &project_dirs {
+            let dst_wt = new_dir.join(dir_name);
+            if dst_wt.exists() {
+                if let Err(e) = force_remove_dir_all(&dst_wt) {
+                    rollback_staged_moves(staged);
+                    if !target_existed_before {
+                        remove_empty_dir_if_empty(&new_dir);
+                    }
+                    return Err(AppError::Build(format!(
+                        "清理目标目录已有缓存 `{}` 失败：{e}",
+                        dst_wt.display()
+                    )));
+                }
+            }
+
+            let (_, src_bytes) = dir_stats(src_wt);
+            let has_pnpm_or_reparse = node_modules_has_reparse_or_pnpm(src_wt);
+
+            if has_pnpm_or_reparse {
+                // Windows pnpm junctions hardcode absolute paths inside node_modules;
+                // copy source + .git cleanly and let next build relink node_modules from store.
+                if let Err(err) =
+                    copy_dir_recursive(src_wt, &dst_wt, &["node_modules", ".fe-packing-lockhash"])
+                {
+                    let _ = force_remove_dir_all(&dst_wt);
+                    rollback_staged_moves(staged);
+                    if !target_existed_before {
+                        remove_empty_dir_if_empty(&new_dir);
+                    }
+                    return Err(AppError::Build(format!(
+                        "迁移项目 `{dir_name}` Worktree 失败：{err}"
+                    )));
+                }
+                staged.push(StagedWorktreeMove::Copied {
+                    src: src_wt.clone(),
+                    dst: dst_wt,
+                    repo_path: repo_path.clone(),
+                    src_bytes,
+                    skipped_pnpm_nm: true,
+                });
+            } else {
+                // Fast O(1) rename on same drive; multi-threaded copy across drives.
+                match std::fs::rename(src_wt, &dst_wt) {
+                    Ok(()) => {
+                        staged.push(StagedWorktreeMove::Renamed {
+                            src: src_wt.clone(),
+                            dst: dst_wt,
+                            repo_path: repo_path.clone(),
+                            bytes: src_bytes,
+                        });
+                    }
+                    Err(_) => {
+                        if let Err(err) = copy_full_worktree_dir(src_wt, &dst_wt) {
+                            let _ = force_remove_dir_all(&dst_wt);
+                            rollback_staged_moves(staged);
+                            if !target_existed_before {
+                                remove_empty_dir_if_empty(&new_dir);
+                            }
+                            return Err(AppError::Build(format!(
+                                "跨盘复制项目 `{dir_name}` Worktree 失败：{err}"
+                            )));
+                        }
+                        staged.push(StagedWorktreeMove::Copied {
+                            src: src_wt.clone(),
+                            dst: dst_wt,
+                            repo_path: repo_path.clone(),
+                            src_bytes,
+                            skipped_pnpm_nm: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: Commit setting, write marker, repair git worktree links, and clean up old_dir
+    if let Err(err) = write_worktrees_marker(&new_dir) {
+        rollback_staged_moves(staged);
+        return Err(err);
+    }
+    if let Err(err) = db.set_custom_worktrees_dir(&setting_value) {
+        rollback_staged_moves(staged);
+        return Err(err);
+    }
+
+    let mut migrated_count = 0usize;
+    let mut cleaned_count = 0usize;
+    let mut skipped_pnpm_node_modules_count = 0usize;
+    let mut migrated_bytes = 0u64;
+    let mut freed_old_bytes = 0u64;
+    let mut repos_to_prune: Vec<PathBuf> = Vec::new();
+
+    if migrate_existing {
+        for item in staged {
+            match item {
+                StagedWorktreeMove::Renamed {
+                    dst,
+                    repo_path,
+                    bytes,
+                    ..
+                } => {
+                    migrated_count += 1;
+                    migrated_bytes += bytes;
+                    freed_old_bytes += bytes;
+                    if let Some(repo) = repo_path {
+                        repair_worktree(&repo, &dst);
+                        repos_to_prune.push(repo);
+                    }
+                }
+                StagedWorktreeMove::Copied {
+                    src,
+                    dst,
+                    repo_path,
+                    src_bytes,
+                    skipped_pnpm_nm,
+                } => {
+                    migrated_count += 1;
+                    let (_, dst_bytes) = dir_stats(&dst);
+                    migrated_bytes += dst_bytes;
+                    if skipped_pnpm_nm {
+                        skipped_pnpm_node_modules_count += 1;
+                    }
+                    if let Some(repo) = repo_path {
+                        repair_worktree(&repo, &dst);
+                        repos_to_prune.push(repo);
+                    }
+                    if force_remove_dir_all(&src).is_ok() {
+                        freed_old_bytes += src_bytes;
+                    }
+                }
+            }
+        }
+    } else {
+        for (_, src_wt, repo_path) in project_dirs {
+            let (_, bytes) = dir_stats(&src_wt);
+            if force_remove_dir_all(&src_wt).is_ok() {
+                cleaned_count += 1;
+                freed_old_bytes += bytes;
+                if let Some(repo) = repo_path {
+                    repos_to_prune.push(repo);
+                }
+            }
+        }
+    }
+
+    // Clean any orphan dirs left in old_dir so old space is freed
+    for orphan in orphan_dirs {
+        let (_, bytes) = remove_dir_and_measure(&orphan);
+        if !orphan.exists() {
+            cleaned_count += 1;
+            freed_old_bytes += bytes;
+        }
+    }
+
+    for repo in repos_to_prune {
+        prune_worktrees(&repo);
+    }
+
+    // Remove marker & empty old custom directory if it's no longer active
+    let old_marker = old_dir.join(WORKTREES_MARKER_FILE);
+    if old_marker.is_file() {
+        let _ = std::fs::remove_file(&old_marker);
+    }
+    if !paths_equal(&old_dir, &default_dir) {
+        remove_empty_dir_if_empty(&old_dir);
+    }
+
+    Ok(WorktreeMigrationResult {
+        old_worktrees_dir: old_dir.to_string_lossy().to_string(),
+        new_worktrees_dir: new_dir.to_string_lossy().to_string(),
+        is_default,
+        migrated_count,
+        cleaned_count,
+        skipped_pnpm_node_modules_count,
+        migrated_bytes,
+        freed_old_bytes,
     })
 }
 
@@ -809,5 +1454,223 @@ mod tests {
         assert!(!wt_a.exists());
         assert!(wt_b.exists());
         assert!(wt_orphan.exists());
+    }
+
+    #[test]
+    fn migrate_worktrees_validates_paths_and_migrates_real_git_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("app-data");
+        let artifacts_dir = data_dir.join("artifacts");
+        let logs_dir = data_dir.join("logs");
+        let default_wt_dir = default_worktrees_dir(&data_dir);
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&default_wt_dir).unwrap();
+
+        // Create a real local git repository
+        let repo_dir = tmp.path().join("sample-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-b", "master"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test User"]);
+        std::fs::write(repo_dir.join("package.json"), r#"{"name":"sample"}"#).unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init"]);
+        let sha_out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let commit_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+
+        let db = Database::open(&data_dir.join("test.db")).unwrap();
+        let proj_npm = db
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "sample-npm".into(),
+                repo_path: repo_dir.to_string_lossy().to_string(),
+                remote_name: "origin".into(),
+                package_manager: "npm".into(),
+                detected_package_manager: "npm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![],
+            })
+            .unwrap();
+        let proj_pnpm = db
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "sample-pnpm".into(),
+                repo_path: tmp.path().join("other-repo").to_string_lossy().to_string(),
+                remote_name: "origin".into(),
+                package_manager: "pnpm".into(),
+                detected_package_manager: "pnpm".into(),
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![],
+            })
+            .unwrap();
+
+        // Create real git worktree for proj_npm with regular node_modules
+        let wt_npm = crate::git_ops::prepare_isolated_worktree(
+            &repo_dir,
+            &proj_npm.id,
+            &commit_sha,
+            &default_wt_dir,
+        )
+        .unwrap();
+        std::fs::create_dir_all(wt_npm.join("node_modules").join("dep-a")).unwrap();
+        std::fs::write(
+            wt_npm.join("node_modules").join("dep-a").join("index.js"),
+            b"module.exports = 1;",
+        )
+        .unwrap();
+        std::fs::write(wt_npm.join(".fe-packing-lockhash"), b"hash-npm").unwrap();
+
+        // Create simulated pnpm worktree with .pnpm directory
+        let wt_pnpm = default_wt_dir.join(&proj_pnpm.id);
+        std::fs::create_dir_all(wt_pnpm.join("node_modules").join(".pnpm").join("pkg@1")).unwrap();
+        std::fs::write(wt_pnpm.join("package.json"), b"{}").unwrap();
+        std::fs::write(wt_pnpm.join(".fe-packing-lockhash"), b"hash-pnpm").unwrap();
+
+        // Also create an orphan dir in default_wt_dir
+        let wt_orphan = default_wt_dir.join("stale-orphan");
+        std::fs::create_dir_all(&wt_orphan).unwrap();
+        std::fs::write(wt_orphan.join("old.txt"), b"old").unwrap();
+
+        let locks = TaskLocks::default();
+
+        // Validation: reject relative path
+        assert!(migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            "relative/worktrees",
+            true
+        )
+        .is_err());
+
+        // Validation: reject overlapping repo directory
+        assert!(migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            &repo_dir.to_string_lossy(),
+            true
+        )
+        .is_err());
+
+        // Validation: reject non-empty unrelated directory
+        let non_empty_dir = tmp.path().join("personal-docs");
+        std::fs::create_dir_all(&non_empty_dir).unwrap();
+        std::fs::write(non_empty_dir.join("important.docx"), b"data").unwrap();
+        assert!(migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            &non_empty_dir.to_string_lossy(),
+            true
+        )
+        .is_err());
+
+        // Validation: block while any project lock is held
+        let busy_guard = locks.acquire_project(&proj_npm.id).unwrap();
+        let target_dir = tmp.path().join("custom-worktrees");
+        assert!(migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            &target_dir.to_string_lossy(),
+            true
+        )
+        .is_err());
+        drop(busy_guard);
+
+        // Execute one-click migration
+        let res = migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            &target_dir.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        assert!(!res.is_default);
+        assert_eq!(res.migrated_count, 2);
+        assert_eq!(res.cleaned_count, 1); // orphan cleaned
+        assert_eq!(res.skipped_pnpm_node_modules_count, 1);
+        assert_eq!(
+            db.get_custom_worktrees_dir(),
+            target_dir.to_string_lossy().to_string()
+        );
+        assert!(target_dir.join(WORKTREES_MARKER_FILE).is_file());
+        assert!(!default_wt_dir.join(&proj_npm.id).exists());
+        assert!(!default_wt_dir.join(&proj_pnpm.id).exists());
+        assert!(!wt_orphan.exists());
+
+        // Verify npm node_modules and lockhash were preserved
+        let migrated_npm = target_dir.join(&proj_npm.id);
+        assert!(migrated_npm
+            .join("node_modules")
+            .join("dep-a")
+            .join("index.js")
+            .is_file());
+        assert!(migrated_npm.join(".fe-packing-lockhash").is_file());
+
+        // Verify pnpm node_modules and lockhash were omitted so next build cleanly relinks
+        let migrated_pnpm = target_dir.join(&proj_pnpm.id);
+        assert!(migrated_pnpm.join("package.json").is_file());
+        assert!(!migrated_pnpm.join("node_modules").exists());
+        assert!(!migrated_pnpm.join(".fe-packing-lockhash").exists());
+
+        // Verify git worktree is valid and reusable at the migrated location
+        let reused = crate::git_ops::prepare_isolated_worktree(
+            &repo_dir,
+            &proj_npm.id,
+            &commit_sha,
+            &target_dir,
+        )
+        .unwrap();
+        assert_eq!(reused, migrated_npm);
+        assert!(reused
+            .join("node_modules")
+            .join("dep-a")
+            .join("index.js")
+            .is_file());
+
+        // Switch back to default directory with migrate_existing = false (clean & reset)
+        let reset = migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            "",
+            false,
+        )
+        .unwrap();
+        assert!(reset.is_default);
+        assert_eq!(reset.migrated_count, 0);
+        assert_eq!(reset.cleaned_count, 2);
+        assert_eq!(db.get_custom_worktrees_dir(), "");
+        assert!(!target_dir.exists());
     }
 }

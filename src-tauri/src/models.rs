@@ -464,6 +464,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub build_node_memory_mb: u32,
     #[serde(default)]
+    pub custom_worktrees_dir: String,
+    #[serde(default)]
     pub detected_node_memory_mb: Option<u32>,
     #[serde(default)]
     pub detected_node_memory_source: String,
@@ -506,6 +508,8 @@ pub struct SaveAppSettingsInput {
     pub task_log_retention_count: Option<u32>,
     #[serde(default)]
     pub build_node_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub custom_worktrees_dir: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +617,12 @@ pub struct WorktreeCacheEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageStats {
     pub data_dir: String,
+    #[serde(default)]
+    pub worktrees_dir: String,
+    #[serde(default)]
+    pub default_worktrees_dir: String,
+    #[serde(default)]
+    pub custom_worktrees_dir: String,
     pub artifacts_bytes: u64,
     pub artifacts_count: usize,
     pub worktrees_bytes: u64,
@@ -650,4 +660,16 @@ pub struct SingleWorktreeCleanupResult {
     pub project_name: String,
     pub removed: bool,
     pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeMigrationResult {
+    pub old_worktrees_dir: String,
+    pub new_worktrees_dir: String,
+    pub is_default: bool,
+    pub migrated_count: usize,
+    pub cleaned_count: usize,
+    pub skipped_pnpm_node_modules_count: usize,
+    pub migrated_bytes: u64,
+    pub freed_old_bytes: u64,
 }

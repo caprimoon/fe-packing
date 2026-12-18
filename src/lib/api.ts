@@ -32,6 +32,7 @@ import type {
   WecomCaptureResult,
   WecomNotifyResult,
   WecomTestResult,
+  WorktreeMigrationResult,
 } from '@/types/ipc'
 
 export const api = {
@@ -235,4 +236,9 @@ export const api = {
     invoke<void>('delete_artifact_item', { artifactId }),
   deleteWorktreeItem: (dirName: string) =>
     invoke<SingleWorktreeCleanupResult>('delete_worktree_item', { dirName }),
+  migrateWorktreesDirectory: (params: { targetDir: string; migrateExisting: boolean }) =>
+    invoke<WorktreeMigrationResult>('migrate_worktrees_directory', {
+      targetDir: params.targetDir,
+      migrateExisting: params.migrateExisting,
+    }),
 }

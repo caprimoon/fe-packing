@@ -410,6 +410,10 @@ impl Database {
         let build_node_memory_mb = Self::get_setting_raw(&conn, "build_node_memory_mb")?
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
+        let custom_worktrees_dir = Self::get_setting_raw(&conn, "worktrees_dir")?
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         drop(conn);
         let detected_node = crate::builder::detect_system_node_memory();
         let wecom_has_secret = cfg
@@ -447,6 +451,7 @@ impl Database {
             artifact_retention_count,
             task_log_retention_count,
             build_node_memory_mb,
+            custom_worktrees_dir,
             detected_node_memory_mb: detected_node.memory_mb,
             detected_node_memory_source: detected_node.source,
             detected_node_options: detected_node.node_options,
@@ -648,9 +653,30 @@ impl Database {
                 let valid_mem = Self::validate_build_node_memory_mb(mem_mb)?;
                 Self::set_setting_raw(&conn, "build_node_memory_mb", &valid_mem.to_string())?;
             }
+            if let Some(ref wt_dir) = input.custom_worktrees_dir {
+                Self::set_setting_raw(&conn, "worktrees_dir", wt_dir.trim())?;
+            }
         }
 
         self.get_app_settings()
+    }
+
+    pub fn get_custom_worktrees_dir(&self) -> String {
+        let Ok(conn) = self.conn.lock() else {
+            return String::new();
+        };
+        Self::get_setting_raw(&conn, "worktrees_dir")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    pub fn set_custom_worktrees_dir(&self, path: &str) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        Self::set_setting_raw(&conn, "worktrees_dir", path.trim())?;
+        Ok(())
     }
 
     pub fn validate_build_node_memory_mb(mem_mb: u32) -> AppResult<u32> {
@@ -2649,6 +2675,7 @@ mod tests {
                 artifact_retention_count: None,
                 task_log_retention_count: None,
                 build_node_memory_mb: None,
+                custom_worktrees_dir: None,
             })
             .unwrap();
         assert!(!saved.system_notifications_enabled);
@@ -2682,6 +2709,7 @@ mod tests {
                 artifact_retention_count: Some(3),
                 task_log_retention_count: Some(40),
                 build_node_memory_mb: Some(8192),
+                custom_worktrees_dir: None,
             })
             .unwrap();
         assert!(updated.system_notifications_enabled);

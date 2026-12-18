@@ -20,7 +20,27 @@ impl Drop for LockGuard {
     }
 }
 
+const GLOBAL_LOCK_KEY: &str = "__global__";
+
 impl TaskLocks {
+    /// Global exclusive lock (used for cross-project maintenance such as migrating the worktrees directory).
+    pub fn acquire_global(&self) -> AppResult<LockGuard> {
+        let mut set = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Locked("任务锁内部状态异常".into()))?;
+        if !set.is_empty() {
+            return Err(AppError::Locked(
+                "当前有构建、部署或回滚任务正在执行，请等待全部任务完成后再切换或迁移 Worktree 目录".into(),
+            ));
+        }
+        set.insert(GLOBAL_LOCK_KEY.to_string());
+        Ok(LockGuard {
+            key: GLOBAL_LOCK_KEY.to_string(),
+            active: Arc::clone(&self.active),
+        })
+    }
+
     /// Environment-level lock (used for deploy / rollback where each environment targets its own remote directory).
     /// Also refuses if a project-wide build lock is currently active for the same project.
     pub fn acquire(&self, project_id: &str, environment_id: &str) -> AppResult<LockGuard> {
@@ -30,6 +50,11 @@ impl TaskLocks {
             .active
             .lock()
             .map_err(|_| AppError::Locked("任务锁内部状态异常".into()))?;
+        if set.contains(GLOBAL_LOCK_KEY) {
+            return Err(AppError::Locked(
+                "正在迁移 Worktree 目录，请等待迁移完成后再执行任务".into(),
+            ));
+        }
         if set.contains(&project_key) || set.contains(&env_key) {
             return Err(AppError::Locked(
                 "当前项目或环境已有正在执行中的构建、部署或回滚任务，请等待其完成".into(),
@@ -51,6 +76,11 @@ impl TaskLocks {
             .active
             .lock()
             .map_err(|_| AppError::Locked("任务锁内部状态异常".into()))?;
+        if set.contains(GLOBAL_LOCK_KEY) {
+            return Err(AppError::Locked(
+                "正在迁移 Worktree 目录，请等待迁移完成后再启动构建".into(),
+            ));
+        }
         if set.contains(&project_key) || set.iter().any(|k| k.starts_with(&env_prefix)) {
             return Err(AppError::Locked(
                 "当前项目已有正在执行中的构建或发布任务（共享隔离构建工作树），请等待当前任务完成后再启动".into(),
@@ -69,7 +99,9 @@ impl TaskLocks {
         self.active
             .lock()
             .map(|set| {
-                set.contains(&project_key) || set.iter().any(|k| k.starts_with(&env_prefix))
+                set.contains(GLOBAL_LOCK_KEY)
+                    || set.contains(&project_key)
+                    || set.iter().any(|k| k.starts_with(&env_prefix))
             })
             .unwrap_or(true)
     }
@@ -86,9 +118,17 @@ mod tests {
         assert!(locks.is_project_busy("proj-1"));
         assert!(locks.acquire_project("proj-1").is_err());
         assert!(locks.acquire("proj-1", "env-2").is_err());
+        assert!(locks.acquire_global().is_err());
         assert!(locks.acquire_project("proj-2").is_ok());
         drop(g1);
         assert!(!locks.is_project_busy("proj-1"));
         assert!(locks.acquire("proj-1", "env-1").is_ok());
+
+        let gg = locks.acquire_global().unwrap();
+        assert!(locks.is_project_busy("proj-1"));
+        assert!(locks.acquire_project("proj-1").is_err());
+        assert!(locks.acquire("proj-1", "env-1").is_err());
+        drop(gg);
+        assert!(!locks.is_project_busy("proj-1"));
     }
 }

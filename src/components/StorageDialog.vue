@@ -1,19 +1,24 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { open as openDirectoryDialog } from '@tauri-apps/plugin-dialog'
 import {
   Archive,
+  ArrowRightLeft,
   CheckCircle2,
   FileText,
   FolderGit2,
+  FolderOpen,
   HardDrive,
   Loader2,
   Package,
   RefreshCw,
+  RotateCcw,
   Trash2,
 } from 'lucide-vue-next'
 import Dialog from '@/components/ui/Dialog.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
+import Checkbox from '@/components/ui/Checkbox.vue'
 import Badge from '@/components/ui/Badge.vue'
 import { api } from '@/lib/api'
 import { formatBytes } from '@/lib/utils'
@@ -29,6 +34,7 @@ const emit = defineEmits<{
 const stats = ref<StorageStats | null>(null)
 const loading = ref(false)
 const busy = ref(false)
+const migrating = ref(false)
 const deletingDirName = ref<string | null>(null)
 const errorMsg = ref<string | null>(null)
 const successMsg = ref<string | null>(null)
@@ -36,11 +42,49 @@ const successMsg = ref<string | null>(null)
 const artifactRetention = ref<number>(2)
 const taskLogRetention = ref<number>(50)
 const buildNodeMemoryMb = ref<number>(0)
+const worktreesDirInput = ref<string>('')
+const migrateExistingWorktrees = ref<boolean>(true)
+
+const isCustomWorktreesDir = computed(() => Boolean(stats.value?.custom_worktrees_dir?.trim()))
+
+function normalizeComparePath(raw: string): string {
+  return raw.trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()
+}
+
+const isWorktreesDirDirty = computed(() => {
+  if (!stats.value) return false
+  const current = normalizeComparePath(stats.value.worktrees_dir)
+  const targetRaw = worktreesDirInput.value.trim()
+  const effectiveTarget = normalizeComparePath(targetRaw || stats.value.default_worktrees_dir)
+  return current !== effectiveTarget
+})
+
+const isInputDefaultDir = computed(() => {
+  if (!stats.value) return true
+  const targetRaw = worktreesDirInput.value.trim()
+  if (!targetRaw) return true
+  return (
+    normalizeComparePath(targetRaw) === normalizeComparePath(stats.value.default_worktrees_dir)
+  )
+})
+
+const migrateButtonLabel = computed(() => {
+  if (migrating.value) {
+    return migrateExistingWorktrees.value && (stats.value?.worktrees_count ?? 0) > 0
+      ? '迁移中...'
+      : '切换中...'
+  }
+  if ((stats.value?.worktrees_count ?? 0) === 0) {
+    return isInputDefaultDir.value ? '恢复默认目录' : '应用新目录'
+  }
+  return migrateExistingWorktrees.value ? '一键迁移并切换' : '清空旧缓存并切换'
+})
 
 watch(open, async (val) => {
   if (!val) return
   errorMsg.value = null
   successMsg.value = null
+  migrateExistingWorktrees.value = true
   await refreshStats()
 })
 
@@ -53,10 +97,91 @@ async function refreshStats() {
     artifactRetention.value = res.artifact_retention_count
     taskLogRetention.value = res.task_log_retention_count
     buildNodeMemoryMb.value = res.build_node_memory_mb ?? 0
+    worktreesDirInput.value = res.worktrees_dir
   } catch (err) {
     errorMsg.value = String(err)
   } finally {
     loading.value = false
+  }
+}
+
+async function handleBrowseWorktreesDir() {
+  try {
+    const selected = await openDirectoryDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: worktreesDirInput.value.trim() || stats.value?.worktrees_dir || undefined,
+      title: '选择 Worktree 构建缓存根目录（建议选择非系统盘空文件夹）',
+    })
+    if (!selected || Array.isArray(selected)) return
+    const trimmed = selected.trim()
+    // If user picks a bare drive root like "D:\", automatically append a dedicated subfolder.
+    if (/^[A-Za-z]:[\\/]?$/.test(trimmed)) {
+      worktreesDirInput.value = `${trimmed.slice(0, 2)}\\fe-packing-worktrees`
+    } else {
+      worktreesDirInput.value = trimmed
+    }
+    errorMsg.value = null
+  } catch (err) {
+    errorMsg.value = String(err)
+  }
+}
+
+function handleFillDefaultWorktreesDir() {
+  if (!stats.value) return
+  worktreesDirInput.value = stats.value.default_worktrees_dir
+  errorMsg.value = null
+}
+
+async function handleMigrateWorktreesDir() {
+  if (!stats.value || !isWorktreesDirDirty.value) return
+  migrating.value = true
+  errorMsg.value = null
+  successMsg.value = null
+  try {
+    const rawTarget = worktreesDirInput.value.trim()
+    const targetDir =
+      !rawTarget ||
+      normalizeComparePath(rawTarget) === normalizeComparePath(stats.value.default_worktrees_dir)
+        ? ''
+        : rawTarget
+    const res = await api.migrateWorktreesDirectory({
+      targetDir,
+      migrateExisting: migrateExistingWorktrees.value,
+    })
+    await refreshStats()
+    try {
+      const latestSettings = await api.getAppSettings()
+      emit('settings-saved', latestSettings)
+    } catch {
+      // Ignore secondary refresh error
+    }
+    emit('cleaned')
+
+    const parts: string[] = [
+      res.is_default
+        ? `已恢复为默认 Worktree 目录（${res.new_worktrees_dir}）`
+        : `已切换 Worktree 目录至 ${res.new_worktrees_dir}`,
+    ]
+    if (res.migrated_count > 0) {
+      parts.push(`成功迁移 ${res.migrated_count} 个项目 Worktree`)
+    }
+    if (res.cleaned_count > 0) {
+      parts.push(`清理旧目录缓存 ${res.cleaned_count} 项`)
+    }
+    if (res.freed_old_bytes > 0) {
+      parts.push(`释放原目录 ${formatBytes(res.freed_old_bytes)}`)
+    }
+    if (res.skipped_pnpm_node_modules_count > 0) {
+      parts.push(
+        `其中 ${res.skipped_pnpm_node_modules_count} 个 pnpm/联接项目的 node_modules 已自动重置，下次构建将快速重新链接`,
+      )
+    }
+    successMsg.value = parts.join('；')
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    migrating.value = false
   }
 }
 
@@ -155,7 +280,7 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
       <div class="space-y-2">
         <div class="flex items-center justify-between">
           <span class="font-semibold text-foreground">当前本地空间占用</span>
-          <Button variant="ghost" size="sm" :disabled="loading || busy" @click="refreshStats">
+          <Button variant="ghost" size="sm" :disabled="loading || busy || migrating" @click="refreshStats">
             <RefreshCw class="h-3 w-3" :class="loading ? 'animate-spin' : ''" />
             <span>刷新统计</span>
           </Button>
@@ -220,6 +345,75 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
         </div>
       </div>
 
+      <!-- Custom Worktree Cache Directory & One-click Migration -->
+      <div class="rounded-lg border border-border bg-card p-3.5 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 font-semibold text-foreground">
+            <FolderOpen class="h-3.5 w-3.5 text-amber-600" />
+            <span>Worktree 构建缓存目录</span>
+            <Badge v-if="isCustomWorktreesDir" variant="success" class="text-[10px]">
+              自定义目录
+            </Badge>
+            <Badge v-else variant="outline" class="text-[10px]">
+              默认目录
+            </Badge>
+          </div>
+          <Button
+            v-if="isCustomWorktreesDir || !isInputDefaultDir"
+            variant="ghost"
+            size="sm"
+            class="h-6 px-2 text-[11px]"
+            :disabled="busy || migrating || deletingDirName !== null"
+            @click="handleFillDefaultWorktreesDir"
+          >
+            <RotateCcw class="h-3 w-3" />
+            <span>恢复默认路径</span>
+          </Button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <Input
+            v-model="worktreesDirInput"
+            placeholder="例如 D:\fe-packing-worktrees"
+            class="min-w-0 flex-1 font-mono text-[11px]"
+            :disabled="busy || migrating"
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="busy || migrating || deletingDirName !== null"
+            @click="handleBrowseWorktreesDir"
+          >
+            <FolderOpen class="h-3.5 w-3.5" />
+            <span>浏览目录</span>
+          </Button>
+          <Button
+            variant="default"
+            size="sm"
+            :disabled="busy || migrating || deletingDirName !== null || !isWorktreesDirDirty"
+            @click="handleMigrateWorktreesDir"
+          >
+            <Loader2 v-if="migrating" class="h-3.5 w-3.5 animate-spin" />
+            <ArrowRightLeft v-else class="h-3.5 w-3.5" />
+            <span>{{ migrateButtonLabel }}</span>
+          </Button>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label class="flex items-center gap-2 cursor-pointer select-none text-[11px] text-foreground">
+            <Checkbox v-model="migrateExistingWorktrees" :disabled="busy || migrating" />
+            <span>
+              一键迁移现有 Worktree 缓存并清理旧目录
+              <span class="text-muted-foreground">（取消勾选则清空旧目录后直接切换）</span>
+            </span>
+          </label>
+        </div>
+
+        <p class="text-[10px] leading-relaxed text-muted-foreground">
+          建议改到非系统盘（如 <code class="font-mono">D:\fe-packing-worktrees</code>），与 <code class="font-mono">pnpm store</code> 同盘还可走硬链接加速且节省空间。迁移时请确保无运行中的构建或部署任务；pnpm 项目的 <code class="font-mono">node_modules</code> 因 Windows 绝对路径联接限制会自动跳过，下次构建将快速重新链接。
+        </p>
+      </div>
+
       <!-- Per-project Worktree Cache List -->
       <div class="rounded-lg border border-border bg-card p-3.5 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -275,7 +469,7 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
               variant="outline"
               size="sm"
               class="h-7 shrink-0 px-2.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
-              :disabled="busy || wt.is_busy || deletingDirName !== null"
+              :disabled="busy || migrating || wt.is_busy || deletingDirName !== null"
               :title="
                 wt.is_busy
                   ? '该项目正在执行构建/部署任务，暂不可清理'
@@ -444,14 +638,14 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
     <template #footer>
       <div class="flex w-full flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-1.5">
-          <Button variant="outline" size="sm" :disabled="busy" @click="handleClearAllLogs">
+          <Button variant="outline" size="sm" :disabled="busy || migrating" @click="handleClearAllLogs">
             <Trash2 class="h-3.5 w-3.5" />
             <span>清空已完成日志</span>
           </Button>
           <Button
             variant="outline"
             size="sm"
-            :disabled="busy || deletingDirName !== null || (stats?.worktrees_count ?? 0) === 0"
+            :disabled="busy || migrating || deletingDirName !== null || (stats?.worktrees_count ?? 0) === 0"
             title="清理所有空闲项目的 git worktree 与 node_modules 缓存（下次构建会自动重新拉取安装）"
             @click="handleCleanWorktrees"
           >
@@ -461,8 +655,8 @@ async function handleDeleteSingleWorktree(entry: WorktreeCacheEntry) {
         </div>
 
         <div class="flex items-center gap-2">
-          <Button variant="outline" :disabled="busy" @click="open = false">关闭</Button>
-          <Button variant="default" :disabled="busy" @click="handleSaveAndCleanup">
+          <Button variant="outline" :disabled="busy || migrating" @click="open = false">关闭</Button>
+          <Button variant="default" :disabled="busy || migrating" @click="handleSaveAndCleanup">
             <Loader2 v-if="busy" class="h-3.5 w-3.5 animate-spin" />
             <span>{{ busy ? '处理中...' : '保存策略并立即清理' }}</span>
           </Button>

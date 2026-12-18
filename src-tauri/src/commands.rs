@@ -16,7 +16,7 @@ use crate::models::{
     RemoteInspectResult, SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput,
     ServerProfile, SingleWorktreeCleanupResult, StorageCleanupResult, StorageStats, TaskLogEvent,
     TaskRecord, UpdateCheckResult, UpdateProgressEvent, WecomCaptureResult, WecomConfigSecret,
-    WecomNotifyResult, WecomTestResult,
+    WecomNotifyResult, WecomTestResult, WorktreeMigrationResult,
 };
 use crate::notify::{
     capture_wecom_aibot_chat_id, format_deploy_markdown, format_rollback_markdown,
@@ -26,7 +26,8 @@ use crate::scanner::{scan_project_dir, scan_projects_batch};
 use crate::storage::{
     cleanup_project_disk_data, cleanup_updates_cache, cleanup_worktrees,
     clear_finished_task_logs, compute_storage_stats, delete_single_artifact,
-    delete_single_worktree, prune_all_artifacts, prune_task_logs,
+    delete_single_worktree, migrate_worktrees_dir, prune_all_artifacts, prune_task_logs,
+    resolve_worktrees_dir,
 };
 use crate::updater::{
     current_exe_path_string, current_version, detect_install_mode, download_and_apply_update,
@@ -43,11 +44,16 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub artifacts_dir: PathBuf,
-    pub worktrees_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub operator: String,
     pub wecom_capture_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub build_cancels: BuildCancelRegistry,
+}
+
+impl AppState {
+    pub fn current_worktrees_dir(&self) -> PathBuf {
+        resolve_worktrees_dir(&self.data_dir, &self.db.get_custom_worktrees_dir())
+    }
 }
 
 #[tauri::command]
@@ -56,7 +62,7 @@ pub fn get_app_paths(state: State<'_, AppState>) -> AppPathsInfo {
         data_dir: state.data_dir.to_string_lossy().to_string(),
         db_path: state.db_path.to_string_lossy().to_string(),
         artifacts_dir: state.artifacts_dir.to_string_lossy().to_string(),
-        worktrees_dir: state.worktrees_dir.to_string_lossy().to_string(),
+        worktrees_dir: state.current_worktrees_dir().to_string_lossy().to_string(),
         logs_dir: state.logs_dir.to_string_lossy().to_string(),
         current_user: state.operator.clone(),
     }
@@ -120,7 +126,8 @@ pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResu
             "该项目当前有任务正在执行，请等待任务完成后再移除".into(),
         ));
     }
-    cleanup_project_disk_data(&state.db, &state.worktrees_dir, &project_id);
+    let worktrees_dir = state.current_worktrees_dir();
+    cleanup_project_disk_data(&state.db, &worktrees_dir, &project_id);
     state.db.delete_project(&project_id)
 }
 
@@ -148,9 +155,10 @@ pub fn delete_projects_batch(
         }
     }
 
+    let worktrees_dir = state.current_worktrees_dir();
     let mut deleted = 0usize;
     for pid in unique_ids {
-        cleanup_project_disk_data(&state.db, &state.worktrees_dir, &pid);
+        cleanup_project_disk_data(&state.db, &worktrees_dir, &pid);
         match state.db.delete_project(&pid) {
             Ok(()) => deleted += 1,
             Err(AppError::NotFound(_)) => {}
@@ -771,7 +779,7 @@ pub async fn start_build(
     let locks = state.locks.clone();
     let build_cancels = state.build_cancels.clone();
     let paths = BuildPaths {
-        worktrees_dir: state.worktrees_dir.clone(),
+        worktrees_dir: state.current_worktrees_dir(),
         artifacts_dir: state.artifacts_dir.clone(),
         logs_dir: state.logs_dir.clone(),
     };
@@ -1141,7 +1149,7 @@ pub async fn get_storage_stats(state: State<'_, AppState>) -> AppResult<StorageS
     let locks = state.locks.clone();
     let data_dir = state.data_dir.clone();
     let artifacts_dir = state.artifacts_dir.clone();
-    let worktrees_dir = state.worktrees_dir.clone();
+    let worktrees_dir = state.current_worktrees_dir();
     let logs_dir = state.logs_dir.clone();
     tokio::task::spawn_blocking(move || {
         compute_storage_stats(
@@ -1183,7 +1191,7 @@ pub async fn run_storage_cleanup(
     let db = Arc::clone(&state.db);
     let locks = state.locks.clone();
     let data_dir = state.data_dir.clone();
-    let worktrees_dir = state.worktrees_dir.clone();
+    let worktrees_dir = state.current_worktrees_dir();
     let logs_dir = state.logs_dir.clone();
 
     tokio::task::spawn_blocking(move || {
@@ -1243,11 +1251,37 @@ pub async fn delete_worktree_item(
     dir_name: String,
 ) -> AppResult<SingleWorktreeCleanupResult> {
     let db = Arc::clone(&state.db);
-    let worktrees_dir = state.worktrees_dir.clone();
+    let worktrees_dir = state.current_worktrees_dir();
     let locks = state.locks.clone();
     tokio::task::spawn_blocking(move || {
         delete_single_worktree(&db, &worktrees_dir, &locks, &dir_name)
     })
     .await
     .map_err(|e| AppError::Build(format!("清理 Worktree 线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn migrate_worktrees_directory(
+    state: State<'_, AppState>,
+    target_dir: String,
+    migrate_existing: bool,
+) -> AppResult<WorktreeMigrationResult> {
+    let db = Arc::clone(&state.db);
+    let locks = state.locks.clone();
+    let data_dir = state.data_dir.clone();
+    let artifacts_dir = state.artifacts_dir.clone();
+    let logs_dir = state.logs_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        migrate_worktrees_dir(
+            &db,
+            &data_dir,
+            &artifacts_dir,
+            &logs_dir,
+            &locks,
+            &target_dir,
+            migrate_existing,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Build(format!("迁移 Worktree 目录线程异常: {e}")))?
 }

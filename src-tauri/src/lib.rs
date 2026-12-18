@@ -74,15 +74,16 @@ pub fn run() {
                 .expect("failed to resolve app_local_data_dir");
             let db_path = data_dir.join("fe-packing.db");
             let artifacts_dir = data_dir.join("artifacts");
-            let worktrees_dir = data_dir.join("worktrees");
             let logs_dir = data_dir.join("logs");
 
             std::fs::create_dir_all(&artifacts_dir)?;
-            std::fs::create_dir_all(&worktrees_dir)?;
             std::fs::create_dir_all(&logs_dir)?;
             updater::ensure_exe_dir_backup_cleanup();
 
             let db = Arc::new(Database::open(&db_path)?);
+            let worktrees_dir =
+                storage::resolve_worktrees_dir(&data_dir, &db.get_custom_worktrees_dir());
+            let _ = std::fs::create_dir_all(&worktrees_dir);
             let _ = db.mark_stale_running_tasks_interrupted();
             let locks = TaskLocks::default();
             let operator = std::env::var("USERNAME")
@@ -119,7 +120,6 @@ pub fn run() {
                 data_dir,
                 db_path,
                 artifacts_dir,
-                worktrees_dir,
                 logs_dir,
                 operator,
                 wecom_capture_cancel: Arc::new(Mutex::new(None)),
@@ -222,6 +222,7 @@ pub fn run() {
             commands::run_storage_cleanup,
             commands::delete_artifact_item,
             commands::delete_worktree_item,
+            commands::migrate_worktrees_directory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FE Packing");

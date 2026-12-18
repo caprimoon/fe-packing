@@ -394,6 +394,7 @@ export interface AppSettings {
   artifact_retention_count: number
   task_log_retention_count: number
   build_node_memory_mb: number
+  custom_worktrees_dir?: string
   detected_node_memory_mb?: number | null
   detected_node_memory_source?: string
   detected_node_options?: string | null
@@ -419,6 +420,7 @@ export interface SaveAppSettingsInput {
   artifact_retention_count?: number | null
   task_log_retention_count?: number | null
   build_node_memory_mb?: number | null
+  custom_worktrees_dir?: string | null
 }
 
 export interface AppVersionInfo {
@@ -502,6 +504,9 @@ export interface WorktreeCacheEntry {
 
 export interface StorageStats {
   data_dir: string
+  worktrees_dir: string
+  default_worktrees_dir: string
+  custom_worktrees_dir: string
   artifacts_bytes: number
   artifacts_count: number
   worktrees_bytes: number
@@ -532,4 +537,15 @@ export interface SingleWorktreeCleanupResult {
   project_name: string
   removed: boolean
   freed_bytes: number
+}
+
+export interface WorktreeMigrationResult {
+  old_worktrees_dir: string
+  new_worktrees_dir: string
+  is_default: boolean
+  migrated_count: number
+  cleaned_count: number
+  skipped_pnpm_node_modules_count: number
+  migrated_bytes: number
+  freed_old_bytes: number
 }

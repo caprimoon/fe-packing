@@ -249,6 +249,14 @@ pub fn prune_worktrees(repo_path: &Path) {
     }
 }
 
+pub fn repair_worktree(repo_path: &Path, worktree_path: &Path) {
+    if repo_path.is_dir() && is_git_repo(repo_path) && worktree_path.is_dir() {
+        if let Some(wt_str) = worktree_path.to_str() {
+            let _ = run_git(repo_path, &["worktree", "repair", wt_str]);
+        }
+    }
+}
+
 pub fn prepare_isolated_worktree(
     repo_path: &Path,
     project_id: &str,
