@@ -13,10 +13,72 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(windows)]
+struct ProcessJobGuard(isize);
+
+#[cfg(windows)]
+impl ProcessJobGuard {
+    fn create_and_assign(child: &std::process::Child) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        unsafe {
+            let job: HANDLE = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_info = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok_info == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            let ok_assign = AssignProcessToJobObject(job, proc_handle);
+            if ok_assign == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as isize))
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            let _ = TerminateJobObject(self.0 as HANDLE, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        self.terminate();
+        unsafe {
+            let _ = CloseHandle(self.0 as HANDLE);
+        }
+    }
+}
 
 pub const MAX_DEV_LOG_LINES: usize = 1500;
 
@@ -125,6 +187,8 @@ struct ManagedDevProcess {
     logs: VecDeque<DevLogLine>,
     stopping: bool,
     generation: u64,
+    #[cfg(windows)]
+    job: Option<ProcessJobGuard>,
 }
 
 #[derive(Clone, Default)]
@@ -255,6 +319,8 @@ impl DevServerManager {
         })?;
 
         let pid = child.id();
+        #[cfg(windows)]
+        let job_guard = ProcessJobGuard::create_and_assign(&child);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let started_at = Utc::now().to_rfc3339();
@@ -300,6 +366,8 @@ impl DevServerManager {
                     logs,
                     stopping: false,
                     generation,
+                    #[cfg(windows)]
+                    job: job_guard,
                 },
             );
         }
@@ -441,6 +509,10 @@ impl DevServerManager {
                     if entry.generation == generation {
                         let was_stopping = entry.stopping;
                         entry.status.pid = None;
+                        #[cfg(windows)]
+                        {
+                            entry.job = None;
+                        }
                         if was_stopping || exit_code == Some(0) {
                             entry.status.status = "stopped".to_string();
                             entry.status.error_message = None;
@@ -505,6 +577,8 @@ impl DevServerManager {
         FL: Fn(DevLogEvent),
     {
         let mut pid_to_kill: Option<u32> = None;
+        #[cfg(windows)]
+        let mut job_to_terminate: Option<ProcessJobGuard> = None;
         let mut updated_status: Option<DevServerStatus> = None;
         let ts = Utc::now().to_rfc3339();
 
@@ -512,6 +586,10 @@ impl DevServerManager {
             if let Some(entry) = map.get_mut(&project.id) {
                 entry.stopping = true;
                 pid_to_kill = entry.status.pid.take();
+                #[cfg(windows)]
+                {
+                    job_to_terminate = entry.job.take();
+                }
                 entry.status.status = "stopped".to_string();
                 entry.status.error_message = None;
                 push_ring_log(
@@ -526,6 +604,11 @@ impl DevServerManager {
             }
         }
 
+        #[cfg(windows)]
+        if let Some(job) = job_to_terminate {
+            job.terminate();
+            drop(job);
+        }
         if let Some(pid) = pid_to_kill {
             kill_process_tree(pid);
         }
@@ -545,12 +628,23 @@ impl DevServerManager {
     where
         FS: Fn(DevServerStatus),
     {
-        let mut to_kill: Vec<(u32, DevServerStatus)> = Vec::new();
+        #[cfg(windows)]
+        let mut to_kill: Vec<(Option<u32>, Option<ProcessJobGuard>, DevServerStatus)> = Vec::new();
+        #[cfg(not(windows))]
+        let mut to_kill: Vec<(Option<u32>, DevServerStatus)> = Vec::new();
         let ts = Utc::now().to_rfc3339();
 
         if let Ok(mut map) = self.inner.lock() {
             for entry in map.values_mut() {
-                if let Some(pid) = entry.status.pid.take() {
+                let pid = entry.status.pid.take();
+                #[cfg(windows)]
+                let job = entry.job.take();
+                #[cfg(windows)]
+                let active = pid.is_some() || job.is_some();
+                #[cfg(not(windows))]
+                let active = pid.is_some();
+
+                if active {
                     entry.stopping = true;
                     entry.status.status = "stopped".to_string();
                     entry.status.error_message = None;
@@ -562,14 +656,31 @@ impl DevServerManager {
                             line: "已批量停止本地开发服务".to_string(),
                         },
                     );
+                    #[cfg(windows)]
+                    to_kill.push((pid, job, entry.status.clone()));
+                    #[cfg(not(windows))]
                     to_kill.push((pid, entry.status.clone()));
                 }
             }
         }
 
         let count = to_kill.len();
+        #[cfg(windows)]
+        for (pid, job, st) in to_kill {
+            if let Some(j) = job {
+                j.terminate();
+                drop(j);
+            }
+            if let Some(p) = pid {
+                kill_process_tree(p);
+            }
+            emit_status(st);
+        }
+        #[cfg(not(windows))]
         for (pid, st) in to_kill {
-            kill_process_tree(pid);
+            if let Some(p) = pid {
+                kill_process_tree(p);
+            }
             emit_status(st);
         }
         count
@@ -638,5 +749,38 @@ mod tests {
             logs.back().unwrap().line,
             format!("line-{}", MAX_DEV_LOG_LINES + 49)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_guard_kills_child_process_tree_on_drop() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().unwrap();
+        let guard = ProcessJobGuard::create_and_assign(&child)
+            .expect("expected Windows Job Object assignment to succeed");
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child should still be alive before job drop"
+        );
+
+        drop(guard);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(exited, "child process tree should exit immediately when job closes");
     }
 }

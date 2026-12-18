@@ -1052,10 +1052,13 @@ pub async fn download_and_install_update(
     )
     .await?;
 
-    let exit_handle = state.db.clone();
-    let _ = exit_handle;
+    let dev_servers = state.dev_servers.clone();
+    let build_cancels = state.build_cancels.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        build_cancels.cancel_all();
+        dev_servers.stop_all_silent();
+        std::thread::sleep(std::time::Duration::from_millis(150));
         std::process::exit(0);
     });
     Ok(installed_name)
