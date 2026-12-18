@@ -77,6 +77,17 @@ impl BuildCancelRegistry {
         }
     }
 
+    pub fn unregister_if_same(&self, project_id: &str, token: &BuildCancelToken) {
+        if let Ok(mut map) = self.tokens.lock() {
+            let matches = map
+                .get(project_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur.cancelled, &token.cancelled));
+            if matches {
+                map.remove(project_id);
+            }
+        }
+    }
+
     pub fn cancel(&self, project_id: &str) -> bool {
         let token = self
             .tokens
@@ -103,7 +114,7 @@ impl BuildCancelRegistry {
     }
 }
 
-fn kill_process_tree(pid: u32) {
+pub fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("taskkill");
@@ -327,11 +338,35 @@ pub fn run_build_task<S: LogSink + 'static>(
     branch_name: &str,
     commit_sha: &str,
     operator: &str,
-    cancel_token: Option<BuildCancelToken>,
+    cancel_registry: Option<&BuildCancelRegistry>,
     sink_factory: impl FnOnce(&str, &Path) -> AppResult<Arc<S>>,
 ) -> AppResult<(TaskRecord, ArtifactRecord)> {
     let _guard = locks.acquire_project(project_id)?;
-    let cancel = cancel_token.unwrap_or_default();
+
+    struct CancelRegistrationGuard<'a> {
+        registry: Option<&'a BuildCancelRegistry>,
+        project_id: String,
+        token: BuildCancelToken,
+    }
+    impl Drop for CancelRegistrationGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(reg) = self.registry {
+                reg.unregister_if_same(&self.project_id, &self.token);
+            }
+        }
+    }
+
+    // Register cancel token ONLY after acquiring the exclusive project lock,
+    // so concurrent clicks on another environment cannot overwrite or clear an active build's token.
+    let cancel = match cancel_registry {
+        Some(reg) => reg.register(project_id),
+        None => BuildCancelToken::default(),
+    };
+    let _cancel_guard = CancelRegistrationGuard {
+        registry: cancel_registry,
+        project_id: project_id.to_string(),
+        token: cancel.clone(),
+    };
 
     let project = db.get_project(project_id)?;
     let env = db.get_environment(environment_id)?;
@@ -984,6 +1019,29 @@ pub fn detect_system_node_memory() -> DetectedSystemNodeMemory {
         source: "Node.js 默认上限".to_string(),
         node_options: opts,
     }
+}
+
+pub fn resolve_node_options_from_db(db: &Database) -> Option<String> {
+    let configured_mem_mb = db
+        .get_app_settings()
+        .map(|s| s.build_node_memory_mb)
+        .unwrap_or(0);
+    let process_node_opts = std::env::var("NODE_OPTIONS").ok();
+    let registry_node_opts = if process_node_opts
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        read_windows_registry_node_options()
+    } else {
+        None
+    };
+    let (opts, _) = resolve_effective_node_options(
+        process_node_opts.as_deref(),
+        registry_node_opts.as_deref(),
+        configured_mem_mb,
+    );
+    opts
 }
 
 pub fn resolve_effective_node_options(
@@ -1707,7 +1765,6 @@ npm error `npm ci` can only install packages when your package.json and package-
         let env = db.list_environments(&proj.id).unwrap().pop().unwrap();
 
         let registry = BuildCancelRegistry::default();
-        let token = registry.register(&proj.id);
 
         struct CancelOnMarkerSink {
             registry: BuildCancelRegistry,
@@ -1741,7 +1798,7 @@ npm error `npm ci` can only install packages when your package.json and package-
             "master",
             "master",
             "tester",
-            Some(token),
+            Some(&registry),
             move |_, _| {
                 Ok(Arc::new(CancelOnMarkerSink {
                     registry: reg_for_sink,
@@ -1750,7 +1807,6 @@ npm error `npm ci` can only install packages when your package.json and package-
                 }))
             },
         );
-        registry.unregister(&proj.id);
 
         let err = res.expect_err("expected cancelled build error");
         assert!(err.to_string().contains(BUILD_CANCELLED_CODE));

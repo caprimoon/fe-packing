@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::git_ops::{is_git_repo, list_branches, list_remotes};
-use crate::models::{ProjectScanResult, ScannedScript};
+use crate::models::{DevScriptInfo, ProjectScanResult, ScannedScript};
 use crate::validators::{derive_default_env_label, suggest_is_prod};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::Value;
@@ -28,6 +28,52 @@ pub fn load_project_favicon_data_url(dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+pub fn scan_dev_scripts(dir: &Path) -> Vec<DevScriptInfo> {
+    let pkg_path = dir.join("package.json");
+    let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+        return Vec::new();
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(script_obj) = pkg.get("scripts").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut ordered: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in script_obj {
+        let lower = k.to_ascii_lowercase();
+        let is_dev = lower == "dev"
+            || lower.starts_with("dev:")
+            || lower == "serve"
+            || lower.starts_with("serve:")
+            || lower == "start"
+            || lower.starts_with("start:");
+        if is_dev {
+            if let Some(cmd) = v.as_str() {
+                ordered.insert(k.clone(), cmd.to_string());
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    for preferred in ["dev", "serve", "start"] {
+        if let Some(cmd) = ordered.remove(preferred) {
+            result.push(DevScriptInfo {
+                script_name: preferred.to_string(),
+                command: cmd,
+            });
+        }
+    }
+    for (k, cmd) in ordered {
+        result.push(DevScriptInfo {
+            script_name: k,
+            command: cmd,
+        });
+    }
+    result
 }
 
 pub fn scan_project_dir(dir: &Path) -> AppResult<ProjectScanResult> {

@@ -3,6 +3,7 @@ pub mod commands;
 pub mod crypto;
 pub mod db;
 pub mod deployer;
+pub mod dev_server;
 pub mod error;
 pub mod git_ops;
 pub mod locks;
@@ -16,6 +17,7 @@ pub mod validators;
 use crate::builder::BuildCancelRegistry;
 use crate::commands::AppState;
 use crate::db::Database;
+use crate::dev_server::DevServerManager;
 use crate::locks::TaskLocks;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,6 +126,7 @@ pub fn run() {
                 operator,
                 wecom_capture_cancel: Arc::new(Mutex::new(None)),
                 build_cancels: BuildCancelRegistry::default(),
+                dev_servers: DevServerManager::default(),
             });
 
             let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
@@ -139,7 +142,9 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "tray_show" => show_and_focus_main_window(app),
                     "tray_quit" => {
-                        app.state::<AppState>().build_cancels.cancel_all();
+                        let st = app.state::<AppState>();
+                        st.build_cancels.cancel_all();
+                        st.dev_servers.stop_all_silent();
                         app.state::<TrayExitFlag>().allow_exit();
                         app.exit(0);
                     }
@@ -223,7 +228,25 @@ pub fn run() {
             commands::delete_artifact_item,
             commands::delete_worktree_item,
             commands::migrate_worktrees_directory,
+            commands::list_dev_projects,
+            commands::start_dev_server,
+            commands::stop_dev_server,
+            commands::restart_dev_server,
+            commands::stop_all_dev_servers,
+            commands::get_dev_server_logs,
+            commands::clear_dev_server_logs,
+            commands::list_dev_groups,
+            commands::save_dev_group,
+            commands::delete_dev_group,
+            commands::start_dev_group,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FE Packing");
+        .build(tauri::generate_context!())
+        .expect("error while building FE Packing")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let st = app_handle.state::<AppState>();
+                st.build_cancels.cancel_all();
+                st.dev_servers.stop_all_silent();
+            }
+        });
 }

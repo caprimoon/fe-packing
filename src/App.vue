@@ -6,6 +6,7 @@ import TopWorkbenchBar from '@/components/TopWorkbenchBar.vue'
 import ProjectRail from '@/components/ProjectRail.vue'
 import EnvironmentRail from '@/components/EnvironmentRail.vue'
 import ReleaseStage from '@/components/ReleaseStage.vue'
+import DevWorkbench from '@/components/DevWorkbench.vue'
 import AddProjectDialog from '@/components/AddProjectDialog.vue'
 import EditEnvironmentDialog from '@/components/EditEnvironmentDialog.vue'
 import ServerManagerDialog from '@/components/ServerManagerDialog.vue'
@@ -25,6 +26,10 @@ import type {
   AppVersionInfo,
   ArtifactRecord,
   BranchInfo,
+  DevGroup,
+  DevLogLine,
+  DevProjectSummary,
+  DevServerStatus,
   EnvRunningSummary,
   EnvTaskSession,
   EnvironmentRecord,
@@ -58,6 +63,7 @@ const pullingBranch = ref(false)
 const inspectingRemote = ref(false)
 const comparingDiff = ref(false)
 const MAX_LOG_LINES_PER_SESSION = 5000
+const MAX_DEV_LOG_LINES = 1500
 const envSessions = ref<Record<string, EnvTaskSession>>({})
 const terminalOverrideEnvId = ref<string | null>(null)
 const historyLogView = ref<{
@@ -67,6 +73,30 @@ const historyLogView = ref<{
   exitCode: number | null
   logs: TaskLogEvent[]
 } | null>(null)
+
+// Dual-mode workbench (Scheme A: Release vs Local Dev)
+const workMode = ref<'release' | 'dev'>('release')
+const devSummaries = ref<Record<string, DevProjectSummary>>({})
+const devLogs = ref<Record<string, DevLogLine[]>>({})
+const devGroups = ref<DevGroup[]>([])
+const refreshingDevProjects = ref(false)
+let unlistenDevStatus: UnlistenFn | null = null
+let unlistenDevLog: UnlistenFn | null = null
+
+const devStatusByProject = computed<Record<string, DevServerStatus>>(() => {
+  const out: Record<string, DevServerStatus> = {}
+  for (const [pid, summary] of Object.entries(devSummaries.value)) {
+    out[pid] = summary.status
+  }
+  return out
+})
+
+const runningDevCount = computed(
+  () =>
+    Object.values(devSummaries.value).filter(
+      (s) => s.status.status === 'running' || s.status.status === 'starting',
+    ).length,
+)
 
 // Dialog states
 const addProjectOpen = ref(false)
@@ -105,7 +135,7 @@ const toastSuccessTarget = ref<{ projectId: string; environmentId: string } | nu
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.14')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.15')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -624,8 +654,30 @@ onMounted(async () => {
       finalizeEnvSession(session, evt.status, evt.exit_code)
     }
   })
+  unlistenDevStatus = await api.onDevStatusChanged((st) => {
+    const existing = devSummaries.value[st.project_id]
+    if (existing) {
+      devSummaries.value = {
+        ...devSummaries.value,
+        [st.project_id]: { ...existing, status: st },
+      }
+    } else {
+      void refreshDevData()
+    }
+  })
+  unlistenDevLog = await api.onDevLog((evt) => {
+    const cur = devLogs.value[evt.project_id] ?? []
+    const next = cur.length >= MAX_DEV_LOG_LINES ? cur.slice(cur.length - MAX_DEV_LOG_LINES + 1) : [...cur]
+    next.push({
+      timestamp: evt.timestamp,
+      stream: evt.stream,
+      line: evt.line,
+    })
+    devLogs.value = { ...devLogs.value, [evt.project_id]: next }
+  })
   await Promise.all([
     loadAllData(),
+    refreshDevData(),
     api
       .getAppSettings()
       .then((s) => {
@@ -657,7 +709,141 @@ onUnmounted(() => {
   if (autoUpdateTimer) clearTimeout(autoUpdateTimer)
   if (autoUpdateInterval) clearInterval(autoUpdateInterval)
   if (unlistenLog) unlistenLog()
+  if (unlistenDevStatus) unlistenDevStatus()
+  if (unlistenDevLog) unlistenDevLog()
 })
+
+async function refreshDevData() {
+  refreshingDevProjects.value = true
+  try {
+    const [summaryList, groups] = await Promise.all([
+      api.listDevProjects(),
+      api.listDevGroups(),
+    ])
+    const map: Record<string, DevProjectSummary> = {}
+    for (const item of summaryList) {
+      map[item.project_id] = item
+    }
+    devSummaries.value = map
+    devGroups.value = groups
+  } catch {
+    // Ignore transient dev refresh errors
+  } finally {
+    refreshingDevProjects.value = false
+  }
+}
+
+async function handleEnsureDevLogsLoaded(projectId: string) {
+  if (devLogs.value[projectId] && devLogs.value[projectId].length > 0) return
+  try {
+    const lines = await api.getDevServerLogs(projectId)
+    if (lines.length > 0) {
+      devLogs.value = { ...devLogs.value, [projectId]: lines.slice(-MAX_DEV_LOG_LINES) }
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+async function handleStartDevServer(projectId: string, scriptName: string) {
+  toastError.value = null
+  try {
+    const st = await api.startDevServer(projectId, scriptName)
+    const existing = devSummaries.value[projectId]
+    if (existing) {
+      devSummaries.value = {
+        ...devSummaries.value,
+        [projectId]: { ...existing, default_script: scriptName, status: st },
+      }
+    }
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleStopDevServer(projectId: string) {
+  toastError.value = null
+  try {
+    const st = await api.stopDevServer(projectId)
+    const existing = devSummaries.value[projectId]
+    if (existing) {
+      devSummaries.value = {
+        ...devSummaries.value,
+        [projectId]: { ...existing, status: st },
+      }
+    }
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleRestartDevServer(projectId: string, scriptName: string) {
+  toastError.value = null
+  try {
+    const st = await api.restartDevServer(projectId, scriptName)
+    const existing = devSummaries.value[projectId]
+    if (existing) {
+      devSummaries.value = {
+        ...devSummaries.value,
+        [projectId]: { ...existing, default_script: scriptName, status: st },
+      }
+    }
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleStopAllDevServers() {
+  toastError.value = null
+  try {
+    const count = await api.stopAllDevServers()
+    if (count > 0) {
+      showSuccessToast(`已停止全部 ${count} 个本地开发服务`)
+    }
+    await refreshDevData()
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleClearDevLogs(projectId: string) {
+  try {
+    await api.clearDevServerLogs(projectId)
+  } catch {
+    // Ignore
+  }
+  devLogs.value = { ...devLogs.value, [projectId]: [] }
+}
+
+async function handleStartDevGroup(groupId: string) {
+  toastError.value = null
+  try {
+    const started = await api.startDevGroup(groupId)
+    showSuccessToast(`已启动联调组合中的 ${started.length} 个本地开发服务`)
+    await refreshDevData()
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleSaveDevGroup(group: DevGroup) {
+  toastError.value = null
+  try {
+    devGroups.value = await api.saveDevGroup(group)
+    showSuccessToast(`已保存联调组合「${group.name}」`)
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleDeleteDevGroup(groupId: string) {
+  toastError.value = null
+  try {
+    devGroups.value = await api.deleteDevGroup(groupId)
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
 
 async function loadAllData() {
   const [projList, srvList] = await Promise.all([api.listProjects(), api.listServers()])
@@ -671,6 +857,7 @@ async function loadAllData() {
     }),
   )
   environmentsMap.value = map
+  void refreshDevData()
 
   if (!selectedProjectId.value || !projList.some((p) => p.id === selectedProjectId.value)) {
     if (projList.length > 0) {
@@ -1127,6 +1314,12 @@ function handleDismissTerminalTab(envId: string) {
   if (terminalOverrideEnvId.value === envId) {
     terminalOverrideEnvId.value = null
   }
+  const s = envSessions.value[envId]
+  if (s && !s.running && envId !== selectedEnvironmentId.value) {
+    const next = { ...envSessions.value }
+    delete next[envId]
+    envSessions.value = next
+  }
 }
 
 function handleClearTerminalLogs() {
@@ -1408,32 +1601,34 @@ async function executeRollback() {
 async function handleViewTaskLog(task: TaskRecord) {
   const raw = await api.readTaskLog(task.id)
   terminalOverrideEnvId.value = null
+  const nonEmptyLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0)
+  const cappedLines =
+    nonEmptyLines.length > MAX_LOG_LINES_PER_SESSION
+      ? nonEmptyLines.slice(nonEmptyLines.length - MAX_LOG_LINES_PER_SESSION)
+      : nonEmptyLines
   historyLogView.value = {
     environmentId: task.environment_id,
     label: `历史日志 · ${task.task_type.toUpperCase()} · ${task.command_summary}`,
     status: task.status,
     exitCode: task.exit_code,
-    logs: raw
-      .split(/\r?\n/)
-      .filter((line) => line.trim().length > 0)
-      .map((line) => ({
-        task_id: task.id,
-        environment_id: task.environment_id,
-        stream: line.includes('[stderr]')
-          ? 'stderr'
-          : line.includes('[success]')
-            ? 'success'
-            : line.includes('[warn]')
-              ? 'warn'
-              : line.includes('[stdout]')
-                ? 'stdout'
-                : 'system',
-        line,
-        timestamp: task.started_at,
-        done: false,
-        status: null,
-        exit_code: null,
-      })),
+    logs: cappedLines.map((line) => ({
+      task_id: task.id,
+      environment_id: task.environment_id,
+      stream: line.includes('[stderr]')
+        ? 'stderr'
+        : line.includes('[success]')
+          ? 'success'
+          : line.includes('[warn]')
+            ? 'warn'
+            : line.includes('[stdout]')
+              ? 'stdout'
+              : 'system',
+      line,
+      timestamp: task.started_at,
+      done: false,
+      status: null,
+      exit_code: null,
+    })),
   }
 }
 </script>
@@ -1446,6 +1641,9 @@ async function handleViewTaskLog(task: TaskRecord) {
       :wecom-enabled="wecomEnabled"
       :app-version="appVersion"
       :has-update="hasAppUpdate"
+      :work-mode="workMode"
+      :running-dev-count="runningDevCount"
+      @update:work-mode="(m) => (workMode = m)"
       @open-add-project="openAddProject"
       @open-servers="serverManagerOpen = true"
       @open-import-export="importExportOpen = true"
@@ -1566,13 +1764,36 @@ async function handleViewTaskLog(task: TaskRecord) {
         :projects="projects"
         :selected-project-id="selectedProjectId"
         :running-by-project="runningByProject"
+        :dev-status-by-project="devStatusByProject"
         @select-project="(id) => selectProject(id)"
         @open-add-project="openAddProject"
         @toggle-pin="handleTogglePinProject"
         @delete-projects="handleDeleteProjectsBatch"
       />
 
-      <EnvironmentRail
+      <DevWorkbench
+        v-if="workMode === 'dev'"
+        :projects="projects"
+        :selected-project-id="selectedProjectId"
+        :dev-summaries="devSummaries"
+        :dev-logs="devLogs"
+        :dev-groups="devGroups"
+        :refreshing="refreshingDevProjects"
+        @select-project="(id) => selectProject(id)"
+        @refresh="refreshDevData"
+        @start="handleStartDevServer"
+        @stop="handleStopDevServer"
+        @restart="handleRestartDevServer"
+        @stop-all="handleStopAllDevServers"
+        @clear-logs="handleClearDevLogs"
+        @ensure-logs-loaded="handleEnsureDevLogsLoaded"
+        @start-group="handleStartDevGroup"
+        @save-group="handleSaveDevGroup"
+        @delete-group="handleDeleteDevGroup"
+      />
+
+      <template v-else>
+        <EnvironmentRail
         :project="selectedProject"
         :environments="currentEnvironments"
         :selected-environment-id="selectedEnvironmentId"
@@ -1643,6 +1864,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @auto-bind-projects="handleAutoBindProjects"
         @open-storage="storageDialogOpen = true"
       />
+      </template>
     </div>
 
     <!-- Dialogs -->

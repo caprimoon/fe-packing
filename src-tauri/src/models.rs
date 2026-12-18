@@ -673,3 +673,63 @@ pub struct WorktreeMigrationResult {
     pub migrated_bytes: u64,
     pub freed_old_bytes: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevScriptInfo {
+    pub script_name: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevServerStatus {
+    pub project_id: String,
+    pub project_name: String,
+    pub script_name: String,
+    pub package_manager: String,
+    /// "starting" | "running" | "stopped" | "error"
+    pub status: String,
+    pub pid: Option<u32>,
+    pub local_url: Option<String>,
+    pub network_url: Option<String>,
+    pub port: Option<u16>,
+    pub started_at: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevLogLine {
+    pub timestamp: String,
+    pub stream: String,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevLogEvent {
+    pub project_id: String,
+    pub timestamp: String,
+    pub stream: String,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevGroupItem {
+    pub project_id: String,
+    #[serde(default)]
+    pub script_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<DevGroupItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevProjectSummary {
+    pub project_id: String,
+    pub scripts: Vec<DevScriptInfo>,
+    pub default_script: Option<String>,
+    pub status: DevServerStatus,
+}

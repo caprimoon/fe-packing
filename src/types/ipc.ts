@@ -549,3 +549,53 @@ export interface WorktreeMigrationResult {
   migrated_bytes: number
   freed_old_bytes: number
 }
+
+export interface DevScriptInfo {
+  script_name: string
+  command: string
+}
+
+export interface DevServerStatus {
+  project_id: string
+  project_name: string
+  script_name: string
+  package_manager: string
+  status: 'starting' | 'running' | 'stopped' | 'error' | string
+  pid: number | null
+  local_url: string | null
+  network_url: string | null
+  port: number | null
+  started_at: string | null
+  error_message: string | null
+}
+
+export interface DevLogLine {
+  timestamp: string
+  stream: string
+  line: string
+}
+
+export interface DevLogEvent {
+  project_id: string
+  timestamp: string
+  stream: string
+  line: string
+}
+
+export interface DevGroupItem {
+  project_id: string
+  script_name?: string | null
+}
+
+export interface DevGroup {
+  id: string
+  name: string
+  items: DevGroupItem[]
+}
+
+export interface DevProjectSummary {
+  project_id: string
+  scripts: DevScriptInfo[]
+  default_script: string | null
+  status: DevServerStatus
+}

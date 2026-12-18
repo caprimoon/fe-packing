@@ -108,6 +108,32 @@ pub fn validate_remote_dir(path: &str) -> AppResult<RemotePaths> {
         ));
     }
 
+    const FORBIDDEN_SYSTEM_PREFIXES: &[&str] = &[
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/lib",
+        "/lib64",
+        "/root",
+        "/run",
+        "/var/lib",
+        "/var/run",
+        "/var/log",
+    ];
+    let lower_norm = normalized.to_ascii_lowercase();
+    for forbidden in FORBIDDEN_SYSTEM_PREFIXES {
+        if lower_norm == *forbidden || lower_norm.starts_with(&format!("{forbidden}/")) {
+            return Err(AppError::Validation(format!(
+                "禁止将系统高危目录 `{normalized}` 配置为前端部署目标路径，请指定独立的业务站点目录（如 `/www/wwwroot/...` 或 `/data/web/...`）"
+            )));
+        }
+    }
+
     Ok(RemotePaths {
         parent,
         staging: format!("{normalized}-temp"),
@@ -207,6 +233,10 @@ mod tests {
 
         assert!(validate_remote_dir("/").is_err());
         assert!(validate_remote_dir("/data/../etc").is_err());
+        assert!(validate_remote_dir("/etc/nginx").is_err());
+        assert!(validate_remote_dir("/usr/local/bin").is_err());
+        assert!(validate_remote_dir("/var/lib/mysql").is_err());
+        assert!(validate_remote_dir("/root/site").is_err());
         assert!(validate_remote_dir("/data/app;rm -rf /").is_err());
         assert!(validate_remote_dir("relative/path").is_err());
         assert!(validate_remote_dir("/top-level").is_err());

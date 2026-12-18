@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import {
   ArrowUpRight,
   ChevronDown,
@@ -63,21 +63,32 @@ watch(
   },
 )
 
+let activeResizeCleanup: (() => void) | null = null
+
 function startResize(startEvt: MouseEvent) {
   startEvt.preventDefault()
+  activeResizeCleanup?.()
   const startY = startEvt.clientY
   const startH = heightPx.value
   const onMove = (e: MouseEvent) => {
     const delta = e.clientY - startY
     heightPx.value = Math.min(540, Math.max(140, startH + delta))
   }
-  const onUp = () => {
+  const cleanup = () => {
     window.removeEventListener('mousemove', onMove)
-    window.removeEventListener('mouseup', onUp)
+    window.removeEventListener('mouseup', cleanup)
+    if (activeResizeCleanup === cleanup) {
+      activeResizeCleanup = null
+    }
   }
+  activeResizeCleanup = cleanup
   window.addEventListener('mousemove', onMove)
-  window.addEventListener('mouseup', onUp)
+  window.addEventListener('mouseup', cleanup)
 }
+
+onUnmounted(() => {
+  activeResizeCleanup?.()
+})
 
 async function copyAll() {
   const text = filteredLogs.value

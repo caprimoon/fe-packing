@@ -3,6 +3,8 @@ import {
   Bell,
   FolderPlus,
   HardDrive,
+  Play,
+  Rocket,
   Search,
   Server,
   ArrowLeftRight,
@@ -15,9 +17,12 @@ defineProps<{
   wecomEnabled: boolean
   appVersion: string
   hasUpdate: boolean
+  workMode: 'release' | 'dev'
+  runningDevCount: number
 }>()
 
 defineEmits<{
+  (e: 'update:workMode', mode: 'release' | 'dev'): void
   (e: 'open-add-project'): void
   (e: 'open-servers'): void
   (e: 'open-import-export'): void
@@ -58,6 +63,51 @@ defineEmits<{
             有更新
           </span>
         </button>
+
+        <!-- Dual-Mode Workbench Switcher (Scheme A) -->
+        <div class="ml-1 inline-flex items-center rounded-lg border border-border bg-muted/70 p-0.5">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer"
+            :class="
+              workMode === 'release'
+                ? 'bg-primary text-primary-foreground shadow-2xs'
+                : 'text-muted-foreground hover:text-foreground'
+            "
+            @click="$emit('update:workMode', 'release')"
+          >
+            <Rocket class="h-3 w-3" />
+            <span>构建发布</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer"
+            :class="
+              workMode === 'dev'
+                ? 'bg-primary text-primary-foreground shadow-2xs'
+                : 'text-muted-foreground hover:text-foreground'
+            "
+            @click="$emit('update:workMode', 'dev')"
+          >
+            <Play class="h-3 w-3" />
+            <span>本地开发</span>
+            <span
+              v-if="runningDevCount > 0"
+              class="inline-flex items-center gap-1 rounded-full px-1.5 py-0 font-mono text-[10px]"
+              :class="
+                workMode === 'dev'
+                  ? 'bg-primary-foreground/20 text-primary-foreground'
+                  : 'bg-emerald-500/15 text-emerald-700'
+              "
+            >
+              <span
+                class="h-1.5 w-1.5 rounded-full animate-pulse"
+                :class="workMode === 'dev' ? 'bg-emerald-300' : 'bg-emerald-500'"
+              />
+              {{ runningDevCount }}
+            </span>
+          </button>
+        </div>
       </div>
     </div>
 

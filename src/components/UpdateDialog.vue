@@ -258,7 +258,7 @@ async function handleInstallRelease(rel: GitHubReleaseEntry) {
       assetName: asset.name,
       downloadUrl: asset.download_url,
       checksumUrl: rel.checksum_asset?.download_url ?? null,
-      githubProxyUrl: githubProxyUrl.value.trim() || null,
+      githubProxyUrl: githubProxyUrl.value.trim(),
     })
   } catch (err) {
     checkError.value = String(err)

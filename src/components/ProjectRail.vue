@@ -4,13 +4,14 @@ import { Check, CheckCircle2, CheckSquare, FolderGit2, Loader2, Pin, Plus, Trash
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Checkbox from '@/components/ui/Checkbox.vue'
-import type { ProjectRecord, ProjectRunningSummary } from '@/types/ipc'
+import type { DevServerStatus, ProjectRecord, ProjectRunningSummary } from '@/types/ipc'
 import { isUnboundRepoPath } from '@/lib/utils'
 
 const props = defineProps<{
   projects: ProjectRecord[]
   selectedProjectId: string | null
   runningByProject?: Record<string, ProjectRunningSummary>
+  devStatusByProject?: Record<string, DevServerStatus>
 }>()
 
 const emit = defineEmits<{
@@ -249,6 +250,24 @@ const projectSections = computed(() => {
                 <CheckCircle2 v-else-if="runningByProject[p.id].state === 'success'" class="h-2.5 w-2.5" />
                 <XCircle v-else-if="runningByProject[p.id].state === 'failed'" class="h-2.5 w-2.5" />
                 <span class="max-w-14 truncate">{{ runningByProject[p.id].label }}</span>
+              </span>
+              <span
+                v-if="
+                  devStatusByProject?.[p.id] &&
+                  (devStatusByProject[p.id].status === 'running' ||
+                    devStatusByProject[p.id].status === 'starting')
+                "
+                class="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-400/60 bg-emerald-500/15 px-1 py-0.5 font-mono text-[10px] font-medium text-emerald-700"
+                :title="
+                  devStatusByProject[p.id].local_url
+                    ? `Dev 运行中：${devStatusByProject[p.id].local_url}`
+                    : `Dev 启动中：${devStatusByProject[p.id].script_name}`
+                "
+              >
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                <span>{{
+                  devStatusByProject[p.id].port ? `:${devStatusByProject[p.id].port}` : 'Dev'
+                }}</span>
               </span>
             </div>
             <div

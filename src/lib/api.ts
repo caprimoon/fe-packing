@@ -11,6 +11,11 @@ import type {
   BranchPullResult,
   BranchRefreshResult,
   ConnectionTestResult,
+  DevGroup,
+  DevLogEvent,
+  DevLogLine,
+  DevProjectSummary,
+  DevServerStatus,
   EnvironmentRecord,
   ImportSummary,
   NginxRootCandidate,
@@ -241,4 +246,25 @@ export const api = {
       targetDir: params.targetDir,
       migrateExisting: params.migrateExisting,
     }),
+
+  listDevProjects: () => invoke<DevProjectSummary[]>('list_dev_projects'),
+  startDevServer: (projectId: string, scriptName: string) =>
+    invoke<DevServerStatus>('start_dev_server', { projectId, scriptName }),
+  stopDevServer: (projectId: string) =>
+    invoke<DevServerStatus>('stop_dev_server', { projectId }),
+  restartDevServer: (projectId: string, scriptName: string) =>
+    invoke<DevServerStatus>('restart_dev_server', { projectId, scriptName }),
+  stopAllDevServers: () => invoke<number>('stop_all_dev_servers'),
+  getDevServerLogs: (projectId: string) =>
+    invoke<DevLogLine[]>('get_dev_server_logs', { projectId }),
+  clearDevServerLogs: (projectId: string) =>
+    invoke<void>('clear_dev_server_logs', { projectId }),
+  listDevGroups: () => invoke<DevGroup[]>('list_dev_groups'),
+  saveDevGroup: (group: DevGroup) => invoke<DevGroup[]>('save_dev_group', { group }),
+  deleteDevGroup: (groupId: string) => invoke<DevGroup[]>('delete_dev_group', { groupId }),
+  startDevGroup: (groupId: string) => invoke<DevServerStatus[]>('start_dev_group', { groupId }),
+  onDevStatusChanged: (cb: (status: DevServerStatus) => void): Promise<UnlistenFn> =>
+    listen<DevServerStatus>('dev-status-changed', (e) => cb(e.payload)),
+  onDevLog: (cb: (event: DevLogEvent) => void): Promise<UnlistenFn> =>
+    listen<DevLogEvent>('dev-log', (e) => cb(e.payload)),
 }

@@ -2,6 +2,7 @@ use crate::builder::{
     run_build_task, BuildCancelRegistry, BuildPaths, FileAndCallbackLogSink, LogSink,
 };
 use crate::db::{is_unbound_repo_path, Database};
+use crate::dev_server::DevServerManager;
 use crate::deployer::{
     diff_artifact_with_remote, inspect_remote_environment, run_deploy_task, run_rollback_task,
     scan_server_nginx_roots, test_ssh_connection, unpack_tar_gz_to_dir,
@@ -11,7 +12,8 @@ use crate::git_ops::{list_branches, pull_branch, refresh_branches, sync_branch};
 use crate::locks::TaskLocks;
 use crate::models::{
     AppPathsInfo, AppSettings, AppVersionInfo, ArtifactManifest, ArtifactRecord, AutoBindResult,
-    BranchInfo, BranchPullResult, BranchRefreshResult, ConnectionTestResult, EnvironmentRecord,
+    BranchInfo, BranchPullResult, BranchRefreshResult, ConnectionTestResult, DevGroup,
+    DevLogLine, DevProjectSummary, DevServerStatus, EnvironmentRecord,
     ImportSummary, NginxRootCandidate, ProjectRecord, ProjectScanResult, RemoteDiffResult,
     RemoteInspectResult, SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput,
     ServerProfile, SingleWorktreeCleanupResult, StorageCleanupResult, StorageStats, TaskLogEvent,
@@ -20,9 +22,9 @@ use crate::models::{
 };
 use crate::notify::{
     capture_wecom_aibot_chat_id, format_deploy_markdown, format_rollback_markdown,
-    send_wecom_markdown, send_windows_toast, DEFAULT_WECOM_WS_URL,
+    send_wecom_markdown, send_windows_toast,
 };
-use crate::scanner::{scan_project_dir, scan_projects_batch};
+use crate::scanner::{scan_dev_scripts, scan_project_dir, scan_projects_batch};
 use crate::storage::{
     cleanup_project_disk_data, cleanup_updates_cache, cleanup_worktrees,
     clear_finished_task_logs, compute_storage_stats, delete_single_artifact,
@@ -48,6 +50,7 @@ pub struct AppState {
     pub operator: String,
     pub wecom_capture_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub build_cancels: BuildCancelRegistry,
+    pub dev_servers: DevServerManager,
 }
 
 impl AppState {
@@ -126,6 +129,9 @@ pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResu
             "该项目当前有任务正在执行，请等待任务完成后再移除".into(),
         ));
     }
+    if let Ok(proj) = state.db.get_project(&project_id) {
+        state.dev_servers.stop_project(&proj, None, |_| {}, |_| {});
+    }
     let worktrees_dir = state.current_worktrees_dir();
     cleanup_project_disk_data(&state.db, &worktrees_dir, &project_id);
     state.db.delete_project(&project_id)
@@ -158,6 +164,9 @@ pub fn delete_projects_batch(
     let worktrees_dir = state.current_worktrees_dir();
     let mut deleted = 0usize;
     for pid in unique_ids {
+        if let Ok(proj) = state.db.get_project(&pid) {
+            state.dev_servers.stop_project(&proj, None, |_| {}, |_| {});
+        }
         cleanup_project_disk_data(&state.db, &worktrees_dir, &pid);
         match state.db.delete_project(&pid) {
             Ok(()) => deleted += 1,
@@ -526,21 +535,14 @@ fn resolve_wecom_config_from_input(
         "webhook" => "webhook".to_string(),
         _ => "aibot_ws".to_string(),
     };
-    let ws_url = {
-        let trimmed = input.wecom_ws_url.trim();
-        if trimmed.is_empty() {
-            DEFAULT_WECOM_WS_URL.to_string()
-        } else {
-            trimmed.to_string()
-        }
-    };
+    let ws_url = Database::validate_wecom_ws_url(&input.wecom_ws_url)?;
     let secret = match input.wecom_secret.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => Some(s.to_string()),
         _ if input.keep_existing_wecom_secret.unwrap_or(true) => existing.secret,
         _ => None,
     };
     let webhook_url = match input.wecom_webhook_url.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => Some(s.to_string()),
+        Some(s) if !s.is_empty() => Some(Database::validate_wecom_webhook_url(s)?),
         _ if input.keep_existing_wecom_webhook.unwrap_or(true) => existing.webhook_url,
         _ => None,
     };
@@ -786,22 +788,6 @@ pub async fn start_build(
     let operator = state.operator.clone();
 
     tokio::task::spawn_blocking(move || {
-        struct CancelRegistrationGuard {
-            registry: BuildCancelRegistry,
-            project_id: String,
-        }
-        impl Drop for CancelRegistrationGuard {
-            fn drop(&mut self) {
-                self.registry.unregister(&self.project_id);
-            }
-        }
-
-        let cancel_token = build_cancels.register(&project_id);
-        let _cancel_guard = CancelRegistrationGuard {
-            registry: build_cancels,
-            project_id: project_id.clone(),
-        };
-
         let env_id_for_sink = environment_id.clone();
         run_build_task(
             &db,
@@ -812,7 +798,7 @@ pub async fn start_build(
             &branch_name,
             &commit_sha,
             &operator,
-            Some(cancel_token),
+            Some(&build_cancels),
             move |task_id, log_path| {
                 let app_handle = app.clone();
                 let sink = FileAndCallbackLogSink::new(
@@ -959,15 +945,34 @@ pub fn list_tasks(
 
 #[tauri::command]
 pub fn read_task_log(state: State<'_, AppState>, task_id: String) -> AppResult<String> {
-    let tasks = state.db.list_tasks(None, None)?;
-    let task = tasks
-        .into_iter()
-        .find(|t| t.id == task_id)
-        .ok_or_else(|| AppError::NotFound(format!("未找到任务 `{task_id}`")))?;
-    if !PathBuf::from(&task.log_path).exists() {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+    let task = state.db.get_task(&task_id)?;
+    let log_path = PathBuf::from(&task.log_path);
+    if !log_path.exists() {
         return Ok(String::new());
     }
-    Ok(std::fs::read_to_string(&task.log_path)?)
+    let meta = std::fs::metadata(&log_path)?;
+    if meta.len() <= MAX_LOG_READ_BYTES {
+        return Ok(std::fs::read_to_string(&log_path)?);
+    }
+
+    let mut file = std::fs::File::open(&log_path)?;
+    let offset = meta.len().saturating_sub(MAX_LOG_READ_BYTES);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(MAX_LOG_READ_BYTES as usize);
+    file.read_to_end(&mut buf)?;
+    let tail = String::from_utf8_lossy(&buf);
+    // Align to first newline after offset so we don't show a partial first line
+    let aligned = tail
+        .find('\n')
+        .map(|i| &tail[i + 1..])
+        .unwrap_or(&tail);
+    Ok(format!(
+        "[系统提示] 日志文件较大（{:.2} MB），已自动截取末尾 2 MB 内容展示。\n{aligned}",
+        meta.len() as f64 / (1024.0 * 1024.0)
+    ))
 }
 
 #[tauri::command]
@@ -1026,12 +1031,10 @@ pub async fn download_and_install_update(
     github_proxy_url: Option<String>,
 ) -> AppResult<String> {
     let settings = state.db.get_app_settings()?;
-    let proxy = github_proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or(settings.github_proxy_url);
+    let proxy = match github_proxy_url {
+        Some(raw) => raw.trim().to_string(),
+        None => settings.github_proxy_url,
+    };
     let data_dir = state.data_dir.clone();
     let install_mode = detect_install_mode();
 
@@ -1284,4 +1287,210 @@ pub async fn migrate_worktrees_directory(
     })
     .await
     .map_err(|e| AppError::Build(format!("迁移 Worktree 目录线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub fn list_dev_projects(state: State<'_, AppState>) -> AppResult<Vec<DevProjectSummary>> {
+    let projects = state.db.list_projects()?;
+    let defaults = state.db.get_dev_default_scripts();
+    let mut out = Vec::with_capacity(projects.len());
+    for proj in projects {
+        let scripts = if is_unbound_repo_path(&proj.repo_path) {
+            Vec::new()
+        } else {
+            scan_dev_scripts(std::path::Path::new(&proj.repo_path))
+        };
+        let saved_default = defaults.get(&proj.id).cloned();
+        let effective_default = saved_default
+            .filter(|s| scripts.iter().any(|item| item.script_name == *s))
+            .or_else(|| scripts.first().map(|s| s.script_name.clone()));
+        let status = state
+            .dev_servers
+            .get_status(&proj, effective_default.as_deref());
+        out.push(DevProjectSummary {
+            project_id: proj.id,
+            scripts,
+            default_script: effective_default,
+            status,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn start_dev_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    script_name: String,
+) -> AppResult<DevServerStatus> {
+    let app_for_status = app.clone();
+    let app_for_log = app;
+    state.dev_servers.start_project(
+        &state.db,
+        &project_id,
+        &script_name,
+        move |st| {
+            let _ = app_for_status.emit("dev-status-changed", st);
+        },
+        move |evt| {
+            let _ = app_for_log.emit("dev-log", evt);
+        },
+    )
+}
+
+#[tauri::command]
+pub fn stop_dev_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<DevServerStatus> {
+    let proj = state.db.get_project(&project_id)?;
+    let defaults = state.db.get_dev_default_scripts();
+    let default_script = defaults.get(&project_id).map(String::as_str);
+    let app_for_status = app.clone();
+    let app_for_log = app;
+    Ok(state.dev_servers.stop_project(
+        &proj,
+        default_script,
+        move |st| {
+            let _ = app_for_status.emit("dev-status-changed", st);
+        },
+        move |evt| {
+            let _ = app_for_log.emit("dev-log", evt);
+        },
+    ))
+}
+
+#[tauri::command]
+pub fn restart_dev_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    script_name: String,
+) -> AppResult<DevServerStatus> {
+    let proj = state.db.get_project(&project_id)?;
+    let app_stop_s = app.clone();
+    let app_stop_l = app.clone();
+    state.dev_servers.stop_project(
+        &proj,
+        Some(&script_name),
+        move |st| {
+            let _ = app_stop_s.emit("dev-status-changed", st);
+        },
+        move |evt| {
+            let _ = app_stop_l.emit("dev-log", evt);
+        },
+    );
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    let app_for_status = app.clone();
+    let app_for_log = app;
+    state.dev_servers.start_project(
+        &state.db,
+        &project_id,
+        &script_name,
+        move |st| {
+            let _ = app_for_status.emit("dev-status-changed", st);
+        },
+        move |evt| {
+            let _ = app_for_log.emit("dev-log", evt);
+        },
+    )
+}
+
+#[tauri::command]
+pub fn stop_all_dev_servers(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let count = state.dev_servers.stop_all(move |st| {
+        let _ = app.emit("dev-status-changed", st);
+    });
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn get_dev_server_logs(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<Vec<DevLogLine>> {
+    Ok(state.dev_servers.get_logs(&project_id))
+}
+
+#[tauri::command]
+pub fn clear_dev_server_logs(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    state.dev_servers.clear_logs(&project_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_dev_groups(state: State<'_, AppState>) -> AppResult<Vec<DevGroup>> {
+    state.db.list_dev_groups()
+}
+
+#[tauri::command]
+pub fn save_dev_group(state: State<'_, AppState>, group: DevGroup) -> AppResult<Vec<DevGroup>> {
+    state.db.save_dev_group(group)
+}
+
+#[tauri::command]
+pub fn delete_dev_group(state: State<'_, AppState>, group_id: String) -> AppResult<Vec<DevGroup>> {
+    state.db.delete_dev_group(&group_id)
+}
+
+#[tauri::command]
+pub fn start_dev_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> AppResult<Vec<DevServerStatus>> {
+    let groups = state.db.list_dev_groups()?;
+    let group = groups
+        .into_iter()
+        .find(|g| g.id == group_id.trim())
+        .ok_or_else(|| AppError::NotFound(format!("未找到联调组合 `{group_id}`")))?;
+    let defaults = state.db.get_dev_default_scripts();
+    let mut started = Vec::new();
+    let mut errors = Vec::new();
+
+    for item in group.items {
+        let Ok(proj) = state.db.get_project(&item.project_id) else {
+            continue;
+        };
+        if is_unbound_repo_path(&proj.repo_path) {
+            errors.push(format!("「{}」未绑定本地目录", proj.name));
+            continue;
+        }
+        let scripts = scan_dev_scripts(std::path::Path::new(&proj.repo_path));
+        let script = item
+            .script_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| defaults.get(&proj.id).cloned())
+            .or_else(|| scripts.first().map(|s| s.script_name.clone()));
+        let Some(script_name) = script else {
+            errors.push(format!("「{}」未检测到 dev/serve/start 脚本", proj.name));
+            continue;
+        };
+        let app_s = app.clone();
+        let app_l = app.clone();
+        match state.dev_servers.start_project(
+            &state.db,
+            &proj.id,
+            &script_name,
+            move |st| {
+                let _ = app_s.emit("dev-status-changed", st);
+            },
+            move |evt| {
+                let _ = app_l.emit("dev-log", evt);
+            },
+        ) {
+            Ok(st) => started.push(st),
+            Err(e) => errors.push(format!("「{}」{e}", proj.name)),
+        }
+    }
+
+    if started.is_empty() && !errors.is_empty() {
+        return Err(AppError::Build(format!(
+            "联调组合启动失败：{}",
+            errors.join("；")
+        )));
+    }
+    Ok(started)
 }

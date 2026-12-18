@@ -199,6 +199,7 @@ struct ApiRelease {
 enum ReleasesManifestPayload {
     List(Vec<ApiRelease>),
     Wrapped { releases: Vec<ApiRelease> },
+    Single(Box<ApiRelease>),
 }
 
 static API_ETAG_CACHE: OnceLock<Mutex<HashMap<String, (String, Vec<ApiRelease>)>>> =
@@ -216,6 +217,7 @@ fn parse_releases_manifest_json(raw: &str) -> Option<Vec<ApiRelease>> {
     match serde_json::from_str::<ReleasesManifestPayload>(trimmed).ok()? {
         ReleasesManifestPayload::List(list) if !list.is_empty() => Some(list),
         ReleasesManifestPayload::Wrapped { releases } if !releases.is_empty() => Some(releases),
+        ReleasesManifestPayload::Single(single) => Some(vec![*single]),
         _ => None,
     }
 }
@@ -641,6 +643,159 @@ fn validate_repo_release_url(url: &str, expected_repo: &str, label: &str) -> App
     Ok(safe_url)
 }
 
+async fn fetch_expected_sha256_for_asset(
+    client: &reqwest::Client,
+    cs_url: &str,
+    proxy_url: &str,
+    clean_name: &str,
+) -> AppResult<String> {
+    // Prefer direct GitHub fetch for SHA256SUMS.txt first so a proxy cannot tamper with both binary and checksum.
+    // Fall back to configured proxy only when direct access fails (e.g. restricted networks).
+    let mut candidates = vec![(cs_url.to_string(), false)];
+    if !proxy_url.trim().is_empty() {
+        candidates.push((apply_proxy_url(cs_url, proxy_url), true));
+    }
+
+    let mut last_err = String::new();
+    for (url, via_proxy) in candidates {
+        let resp = match client.get(&url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!(
+                    "{}获取 SHA256 校验文件失败: {e}",
+                    if via_proxy { "代理" } else { "直连" }
+                );
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = format!(
+                "{}获取 SHA256 校验文件失败 (HTTP {})",
+                if via_proxy { "代理" } else { "直连" },
+                resp.status()
+            );
+            continue;
+        }
+        let cs_text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = format!("读取 SHA256 校验文件失败: {e}");
+                continue;
+            }
+        };
+        if let Some(expected) = parse_sha256_for_file(&cs_text, clean_name) {
+            return Ok(expected);
+        }
+        last_err = format!("SHA256SUMS.txt 中缺少 `{clean_name}` 的校验摘要");
+    }
+
+    Err(AppError::Deploy(format!("{last_err}，已拒绝安装！")))
+}
+
+async fn download_exe_to_path<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+    clean_name: &str,
+    via_proxy: bool,
+    on_progress: &mut F,
+) -> AppResult<(u64, Option<u64>, String)>
+where
+    F: FnMut(UpdateProgressEvent),
+{
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| AppError::Deploy(format!("下载更新包失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(AppError::Deploy(format!(
+            "下载更新包返回 HTTP {}",
+            resp.status()
+        )));
+    }
+
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let lower_ct = ct.to_ascii_lowercase();
+        if lower_ct.contains("text/html") || lower_ct.contains("application/xhtml") {
+            return Err(AppError::Deploy(format!(
+                "{}返回了 HTML 网页而非可执行安装包（Content-Type: {ct}），可能被代理限流或网关拦截",
+                if via_proxy { "加速代理" } else { "下载源" }
+            )));
+        }
+    }
+
+    let total_bytes = resp.content_length();
+    let mut file = tokio::fs::File::create(dest_path).await?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut header_bytes: Vec<u8> = Vec::with_capacity(2);
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::Deploy(format!("读取更新包数据流失败: {e}")))?
+    {
+        if header_bytes.len() < 2 {
+            let need = 2 - header_bytes.len();
+            header_bytes.extend_from_slice(&chunk[..chunk.len().min(need)]);
+        }
+        file.write_all(&chunk).await?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(120)
+            || total_bytes.is_some_and(|t| downloaded >= t)
+        {
+            let percent = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0))
+                .unwrap_or(0.0);
+            on_progress(UpdateProgressEvent {
+                stage: "downloading".to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent,
+                message: format!(
+                    "正在{}下载 {clean_name}...",
+                    if via_proxy { "通过代理" } else { "直连" }
+                ),
+            });
+            last_emit = Instant::now();
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    if downloaded == 0 {
+        let _ = std::fs::remove_file(dest_path);
+        return Err(AppError::Deploy("下载的更新包为空（0 字节），请检查网络或代理设置".into()));
+    }
+    if header_bytes.as_slice() != b"MZ" {
+        let _ = std::fs::remove_file(dest_path);
+        return Err(AppError::Deploy(format!(
+            "{}返回的内容不是有效的 Windows 可执行文件（缺少 PE/MZ 文件头），可能被代理替换或拦截",
+            if via_proxy { "加速代理" } else { "下载源" }
+        )));
+    }
+    if let Some(expected_len) = total_bytes {
+        if expected_len > 0 && downloaded != expected_len {
+            let _ = std::fs::remove_file(dest_path);
+            return Err(AppError::Deploy(format!(
+                "更新包传输被截断（预期 {expected_len} 字节，实际接收 {downloaded} 字节）"
+            )));
+        }
+    }
+
+    Ok((downloaded, total_bytes, hex::encode(hasher.finalize())))
+}
+
 pub async fn download_and_apply_update<F>(
     data_dir: &Path,
     expected_repo: &str,
@@ -661,6 +816,12 @@ where
         None => None,
     };
 
+    let Some(cs_url) = validated_checksum_url.as_deref() else {
+        return Err(AppError::Deploy(
+            "该版本缺少 SHA256SUMS.txt 完整性校验文件，出于安全考虑已拒绝自动安装（请前往 GitHub 页面手动核验下载）".into(),
+        ));
+    };
+
     let is_setup_exe = clean_name.to_ascii_lowercase().contains("setup")
         || clean_name.to_ascii_lowercase().contains("installer");
 
@@ -676,15 +837,6 @@ where
     let updates_dir = data_dir.join("updates");
     tokio::fs::create_dir_all(&updates_dir).await?;
     let dest_path = updates_dir.join(&clean_name);
-    let effective_download_url = apply_proxy_url(&trimmed_url, proxy_url);
-
-    on_progress(UpdateProgressEvent {
-        stage: "downloading".to_string(),
-        downloaded_bytes: 0,
-        total_bytes: None,
-        percent: 0.0,
-        message: format!("正在连接下载 {clean_name}..."),
-    });
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
@@ -692,57 +844,45 @@ where
         .build()
         .map_err(|e| AppError::Deploy(format!("初始化下载客户端失败: {e}")))?;
 
-    let mut resp = client
-        .get(&effective_download_url)
-        .send()
-        .await
-        .map_err(|e| AppError::Deploy(format!("下载更新包失败: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(AppError::Deploy(format!(
-            "下载更新包返回 HTTP {}",
-            resp.status()
-        )));
+    let mut download_candidates: Vec<(String, bool)> = Vec::new();
+    if !proxy_url.trim().is_empty() {
+        download_candidates.push((apply_proxy_url(&trimmed_url, proxy_url), true));
     }
+    download_candidates.push((trimmed_url.clone(), false));
 
-    let total_bytes = resp.content_length();
-    let mut file = tokio::fs::File::create(&dest_path).await?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
+    let mut last_err: Option<AppError> = None;
+    let mut verified_stats: Option<(u64, Option<u64>)> = None;
 
-    while let Some(chunk) = resp
-        .chunk()
+    for (idx, (candidate_url, via_proxy)) in download_candidates.iter().enumerate() {
+        on_progress(UpdateProgressEvent {
+            stage: "downloading".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: 0.0,
+            message: if idx > 0 {
+                format!("代理通道下载或校验异常，正在回退直连 GitHub 重试下载 {clean_name}...")
+            } else {
+                format!("正在连接下载 {clean_name}...")
+            },
+        });
+
+        let (downloaded, total_bytes, actual_sha256) = match download_exe_to_path(
+            &client,
+            candidate_url,
+            &dest_path,
+            &clean_name,
+            *via_proxy,
+            &mut on_progress,
+        )
         .await
-        .map_err(|e| AppError::Deploy(format!("读取更新包数据流失败: {e}")))?
-    {
-        file.write_all(&chunk).await?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
-
-        if last_emit.elapsed() >= Duration::from_millis(120)
-            || total_bytes.is_some_and(|t| downloaded >= t)
         {
-            let percent = total_bytes
-                .filter(|&t| t > 0)
-                .map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0))
-                .unwrap_or(0.0);
-            on_progress(UpdateProgressEvent {
-                stage: "downloading".to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                percent,
-                message: format!("正在下载 {clean_name}..."),
-            });
-            last_emit = Instant::now();
-        }
-    }
-    file.flush().await?;
-    drop(file);
+            Ok(res) => res,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
 
-    let actual_sha256 = hex::encode(hasher.finalize());
-
-    if let Some(cs_url) = validated_checksum_url.as_deref() {
         on_progress(UpdateProgressEvent {
             stage: "verifying".to_string(),
             downloaded_bytes: downloaded,
@@ -751,41 +891,30 @@ where
             message: "正在校对 SHA256SUMS.txt 完整性签名...".to_string(),
         });
 
-        let effective_cs_url = apply_proxy_url(cs_url, proxy_url);
-        let cs_resp = client
-            .get(&effective_cs_url)
-            .send()
-            .await
-            .map_err(|e| AppError::Deploy(format!("下载 SHA256 校验文件失败: {e}")))?;
-        if !cs_resp.status().is_success() {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err(AppError::Deploy(format!(
-                "获取 SHA256 校验文件失败 (HTTP {})",
-                cs_resp.status()
-            )));
-        }
-        let cs_text = cs_resp
-            .text()
-            .await
-            .map_err(|e| AppError::Deploy(format!("读取 SHA256 校验文件失败: {e}")))?;
-        let Some(expected_sha256) = parse_sha256_for_file(&cs_text, &clean_name) else {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err(AppError::Deploy(format!(
-                "SHA256SUMS.txt 中缺少 `{clean_name}` 的校验摘要，已拒绝安装！"
-            )));
-        };
+        let expected_sha256 =
+            match fetch_expected_sha256_for_asset(&client, cs_url, proxy_url, &clean_name).await {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&dest_path);
+                    return Err(err);
+                }
+            };
+
         if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
             let _ = std::fs::remove_file(&dest_path);
-            return Err(AppError::Deploy(format!(
+            last_err = Some(AppError::Deploy(format!(
                 "更新包 SHA256 校验失败，已终止更新！期望: {expected_sha256}，实际: {actual_sha256}"
             )));
+            continue;
         }
-    } else {
-        let _ = std::fs::remove_file(&dest_path);
-        return Err(AppError::Deploy(
-            "该版本缺少 SHA256SUMS.txt 完整性校验文件，出于安全考虑已拒绝自动安装（请前往 GitHub 页面手动核验下载）".into(),
-        ));
+
+        verified_stats = Some((downloaded, total_bytes));
+        break;
     }
+
+    let Some((downloaded, total_bytes)) = verified_stats else {
+        return Err(last_err.unwrap_or_else(|| AppError::Deploy("下载更新包失败".into())));
+    };
 
     on_progress(UpdateProgressEvent {
         stage: "installing".to_string(),
@@ -1123,6 +1252,18 @@ b4e2c3d4e5f6a708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f81 *./FE-Packing-v
         let parsed_wrapped = parse_releases_manifest_json(&wrapped).unwrap();
         assert_eq!(parsed_wrapped.len(), 1);
         assert_eq!(parsed_wrapped[0].assets.len(), 1);
+
+        let single_json = r####"{
+            "tag_name": "v1.0.14",
+            "name": "FE Packing v1.0.14",
+            "body": "Single object manifest",
+            "html_url": "https://github.com/caprimoon/fe-packing/releases/tag/v1.0.14",
+            "published_at": "2026-12-18T03:00:00Z",
+            "assets": []
+        }"####;
+        let parsed_single = parse_releases_manifest_json(single_json).unwrap();
+        assert_eq!(parsed_single.len(), 1);
+        assert_eq!(parsed_single[0].tag_name, "v1.0.14");
     }
 
     #[test]

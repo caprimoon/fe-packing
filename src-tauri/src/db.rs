@@ -3,7 +3,7 @@ use crate::crypto::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppSettings, ArtifactRecord, BranchInfo, ConfigExportBundle, EnvironmentRecord,
+    AppSettings, ArtifactRecord, BranchInfo, ConfigExportBundle, DevGroup, EnvironmentRecord,
     ExportEnvironmentEntry, ExportProjectEntry, ExportServerEntry, ImportSummary, ProjectRecord,
     RemoteInspectResult, SaveAppSettingsInput, SaveProjectWithEnvsInput, SaveServerInput,
     ServerProfile, ServerProfileSecret, TaskRecord, WecomConfigSecret,
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 pub const UNBOUND_REPO_PREFIX: &str = "__unbound__:";
@@ -154,6 +154,7 @@ impl Database {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
             ",
         )?;
         let db = Self {
@@ -163,8 +164,14 @@ impl Database {
         Ok(db)
     }
 
+    fn lock_conn(&self) -> AppResult<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| AppError::Locked("数据库连接锁内部状态异常，请重启应用".into()))
+    }
+
     fn migrate(&self) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS projects (
@@ -383,7 +390,7 @@ impl Database {
 
     pub fn get_app_settings(&self) -> AppResult<AppSettings> {
         let cfg = self.get_wecom_config_secret()?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let sys_val = Self::get_setting_raw(&conn, "system_notifications_enabled")?;
         let system_notifications_enabled = match sys_val.as_deref() {
             Some("false") | Some("0") => false,
@@ -459,7 +466,7 @@ impl Database {
     }
 
     pub fn get_wecom_config_secret(&self) -> AppResult<WecomConfigSecret> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let enabled = matches!(
             Self::get_setting_raw(&conn, "wecom_enabled")?.as_deref(),
             Some("true") | Some("1")
@@ -521,6 +528,47 @@ impl Database {
         })
     }
 
+    pub fn validate_wecom_ws_url(raw: &str) -> AppResult<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok("wss://openws.work.weixin.qq.com".to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("wss://") {
+            let host = rest
+                .split(['/', ':', '?'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if host == "openws.work.weixin.qq.com" || host.ends_with(".weixin.qq.com") {
+                return Ok(trimmed.to_string());
+            }
+            return Err(AppError::Validation(
+                "企微长连接地址仅允许企业微信官方域名（*.weixin.qq.com）".into(),
+            ));
+        }
+        Err(AppError::Validation(
+            "企微长连接地址必须使用安全加密的 wss:// 协议".into(),
+        ))
+    }
+
+    pub fn validate_wecom_webhook_url(raw: &str) -> AppResult<String> {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("https://")
+            .ok_or_else(|| AppError::Validation("企微 Webhook 地址必须使用 https:// 协议".into()))?;
+        let host = rest
+            .split(['/', ':', '?'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if host != "qyapi.weixin.qq.com" && !host.ends_with(".weixin.qq.com") {
+            return Err(AppError::Validation(
+                "企微 Webhook 地址仅允许企业微信官方域名（qyapi.weixin.qq.com）".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
     pub fn save_app_settings(&self, input: &SaveAppSettingsInput) -> AppResult<AppSettings> {
         let mode = match input.wecom_mode.trim() {
             "aibot_ws" => "aibot_ws".to_string(),
@@ -539,29 +587,13 @@ impl Database {
                 )))
             }
         };
-        let ws_url_trimmed = input.wecom_ws_url.trim();
-        let ws_url = if ws_url_trimmed.is_empty() {
-            "wss://openws.work.weixin.qq.com".to_string()
-        } else if let Some(rest) = ws_url_trimmed.strip_prefix("wss://") {
-            let host = rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase();
-            if host == "openws.work.weixin.qq.com" || host.ends_with(".weixin.qq.com") {
-                ws_url_trimmed.to_string()
-            } else {
-                return Err(AppError::Validation(
-                    "企微长连接地址仅允许企业微信官方域名（*.weixin.qq.com）".into(),
-                ));
-            }
-        } else {
-            return Err(AppError::Validation(
-                "企微长连接地址必须使用安全加密的 wss:// 协议".into(),
-            ));
-        };
+        let ws_url = Self::validate_wecom_ws_url(&input.wecom_ws_url)?;
 
         let bot_id = input.wecom_bot_id.trim().to_string();
         let chat_id = input.wecom_chat_id.trim().to_string();
 
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn()?;
             let existing_secret_enc =
                 Self::get_setting_raw(&conn, "wecom_secret_enc")?.unwrap_or_default();
             let next_secret_enc = match input.wecom_secret.as_deref().map(str::trim) {
@@ -574,16 +606,8 @@ impl Database {
                 Self::get_setting_raw(&conn, "wecom_webhook_url_enc")?.unwrap_or_default();
             let next_webhook_enc = match input.wecom_webhook_url.as_deref().map(str::trim) {
                 Some(url) if !url.is_empty() => {
-                    let rest = url.strip_prefix("https://").ok_or_else(|| {
-                        AppError::Validation("企微 Webhook 地址必须使用 https:// 协议".into())
-                    })?;
-                    let host = rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase();
-                    if host != "qyapi.weixin.qq.com" && !host.ends_with(".weixin.qq.com") {
-                        return Err(AppError::Validation(
-                            "企微 Webhook 地址仅允许企业微信官方域名（qyapi.weixin.qq.com）".into(),
-                        ));
-                    }
-                    protect_local(url)?
+                    let valid = Self::validate_wecom_webhook_url(url)?;
+                    protect_local(&valid)?
                 }
                 _ if input.keep_existing_wecom_webhook.unwrap_or(true) => existing_webhook_enc,
                 _ => String::new(),
@@ -674,7 +698,7 @@ impl Database {
     }
 
     pub fn set_custom_worktrees_dir(&self, path: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         Self::set_setting_raw(&conn, "worktrees_dir", path.trim())?;
         Ok(())
     }
@@ -700,7 +724,7 @@ impl Database {
             None => None,
         };
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn()?;
             Self::set_setting_raw(
                 &conn,
                 "artifact_retention_count",
@@ -720,7 +744,7 @@ impl Database {
 
     pub fn mark_stale_running_tasks_interrupted(&self) -> AppResult<usize> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let updated = conn.execute(
             "UPDATE tasks
              SET status = 'failed',
@@ -740,7 +764,7 @@ impl Database {
     ) -> AppResult<AppSettings> {
         let (repo, proxy) = Self::validate_update_settings(github_repo, github_proxy_url)?;
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn()?;
             Self::set_setting_raw(&conn, "github_repo", &repo)?;
             Self::set_setting_raw(&conn, "github_proxy_url", &proxy)?;
             Self::set_setting_raw(
@@ -753,7 +777,7 @@ impl Database {
     }
 
     pub fn list_projects(&self) -> AppResult<Vec<ProjectRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, repo_path, remote_name, package_manager, detected_package_manager,
                     default_branch, last_branches_json, last_fetched_at, created_at, updated_at,
@@ -795,7 +819,7 @@ impl Database {
     }
 
     pub fn get_project(&self, project_id: &str) -> AppResult<ProjectRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.query_row(
             "SELECT id, name, repo_path, remote_name, package_manager, detected_package_manager,
                     default_branch, last_branches_json, last_fetched_at, created_at, updated_at,
@@ -837,7 +861,7 @@ impl Database {
     pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> AppResult<ProjectRecord> {
         let now = Utc::now().to_rfc3339();
         let affected = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn()?;
             if pinned {
                 conn.execute(
                     "UPDATE projects SET pinned = 1, pinned_at = ?1 WHERE id = ?2",
@@ -872,11 +896,17 @@ impl Database {
             "pnpm".to_string()
         };
 
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
 
         let existing_id: Option<String> = if let Some(ref id) = input.id {
-            Some(id.clone())
+            let trimmed_id = id.trim();
+            if !is_safe_id(trimmed_id) {
+                return Err(AppError::Validation(format!(
+                    "非法的项目 ID：`{trimmed_id}`"
+                )));
+            }
+            Some(trimmed_id.to_string())
         } else {
             tx.query_row(
                 "SELECT id FROM projects WHERE repo_path = ?1",
@@ -1023,7 +1053,7 @@ impl Database {
         branches: &[BranchInfo],
         fetched_at: Option<&str>,
     ) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let json = serde_json::to_string(branches)?;
         let now = Utc::now().to_rfc3339();
         if let Some(ft) = fetched_at {
@@ -1054,7 +1084,7 @@ impl Database {
             "pnpm"
         };
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE projects SET name = ?1, remote_name = ?2, package_manager = ?3, default_branch = ?4, updated_at = ?5 WHERE id = ?6",
             params![name.trim(), remote_name.trim(), pkg_mgr, default_branch.trim(), now, project_id],
@@ -1064,13 +1094,13 @@ impl Database {
     }
 
     pub fn delete_project(&self, project_id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
         Ok(())
     }
 
     pub fn list_environments(&self, project_id: &str) -> AppResult<Vec<EnvironmentRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, project_id, script_name, display_name, is_prod, out_dir, default_branch,
                     server_id, remote_dir, health_check_url, enabled, sort_order,
@@ -1110,7 +1140,7 @@ impl Database {
     }
 
     pub fn get_environment(&self, environment_id: &str) -> AppResult<EnvironmentRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.query_row(
             "SELECT id, project_id, script_name, display_name, is_prod, out_dir, default_branch,
                     server_id, remote_dir, health_check_url, enabled, sort_order,
@@ -1178,7 +1208,7 @@ impl Database {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE environments
              SET display_name = ?1, is_prod = ?2, out_dir = ?3, default_branch = ?4,
@@ -1206,7 +1236,7 @@ impl Database {
         status: &RemoteInspectResult,
     ) -> AppResult<()> {
         let json = serde_json::to_string(status)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE environments SET last_remote_status_json = ?1, last_checked_at = ?2 WHERE id = ?3",
             params![json, status.checked_at, environment_id],
@@ -1215,7 +1245,7 @@ impl Database {
     }
 
     pub fn list_servers(&self) -> AppResult<Vec<ServerProfile>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, host, port, username, auth_type, encrypted_secret,
                     private_key_path, host_fingerprint, remark, created_at, updated_at
@@ -1246,7 +1276,7 @@ impl Database {
     }
 
     pub fn get_server_with_secret(&self, server_id: &str) -> AppResult<ServerProfileSecret> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let row = conn
             .query_row(
                 "SELECT id, name, host, port, username, auth_type, encrypted_secret,
@@ -1308,7 +1338,7 @@ impl Database {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = Utc::now().to_rfc3339();
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let existing_enc: Option<String> = conn
             .query_row(
                 "SELECT encrypted_secret FROM server_profiles WHERE id = ?1",
@@ -1388,7 +1418,7 @@ impl Database {
 
     pub fn set_server_fingerprint(&self, server_id: &str, fingerprint: &str) -> AppResult<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE server_profiles SET host_fingerprint = ?1, updated_at = ?2 WHERE id = ?3",
             params![fingerprint.trim(), now, server_id],
@@ -1397,7 +1427,7 @@ impl Database {
     }
 
     pub fn delete_server(&self, server_id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM server_profiles WHERE id = ?1",
             params![server_id],
@@ -1406,7 +1436,7 @@ impl Database {
     }
 
     pub fn insert_artifact(&self, art: &ArtifactRecord) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO artifacts (
                 id, project_id, environment_id, branch, commit_sha, commit_short_sha,
@@ -1440,7 +1470,7 @@ impl Database {
         project_id: &str,
         environment_id: Option<&str>,
     ) -> AppResult<Vec<ArtifactRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let sql = if environment_id.is_some() {
             "SELECT id, project_id, environment_id, branch, commit_sha, commit_short_sha,
                     commit_message, commit_author, script_name, package_manager,
@@ -1491,7 +1521,7 @@ impl Database {
     }
 
     pub fn get_artifact(&self, artifact_id: &str) -> AppResult<ArtifactRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.query_row(
             "SELECT id, project_id, environment_id, branch, commit_sha, commit_short_sha,
                     commit_message, commit_author, script_name, package_manager,
@@ -1524,7 +1554,7 @@ impl Database {
     }
 
     pub fn list_all_artifacts_for_env(&self, environment_id: &str) -> AppResult<Vec<ArtifactRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, project_id, environment_id, branch, commit_sha, commit_short_sha,
                     commit_message, commit_author, script_name, package_manager,
@@ -1560,13 +1590,13 @@ impl Database {
     }
 
     pub fn delete_artifact(&self, artifact_id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute("DELETE FROM artifacts WHERE id = ?1", params![artifact_id])?;
         Ok(())
     }
 
     pub fn list_all_tasks_desc(&self) -> AppResult<Vec<TaskRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, project_id, environment_id, task_type, status, branch, commit_sha,
                     artifact_id, operator, command_summary, exit_code, log_path,
@@ -1604,7 +1634,7 @@ impl Database {
     }
 
     pub fn delete_task(&self, task_id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
         Ok(())
     }
@@ -1619,7 +1649,7 @@ impl Database {
     }
 
     pub fn insert_task(&self, task: &TaskRecord) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO tasks (
                 id, project_id, environment_id, task_type, status, branch, commit_sha,
@@ -1663,7 +1693,7 @@ impl Database {
         duration_ms: i64,
     ) -> AppResult<()> {
         let finished_at = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE tasks
              SET status = ?1,
@@ -1695,7 +1725,7 @@ impl Database {
         project_id: Option<&str>,
         environment_id: Option<&str>,
     ) -> AppResult<Vec<TaskRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut out = Vec::new();
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TaskRecord> {
             Ok(TaskRecord {
@@ -1762,6 +1792,125 @@ impl Database {
         Ok(out)
     }
 
+    pub fn get_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, project_id, environment_id, task_type, status, branch, commit_sha,
+                    artifact_id, operator, command_summary, exit_code, log_path,
+                    remote_version_before, remote_version_after, error_message,
+                    started_at, finished_at, duration_ms
+             FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| {
+                Ok(TaskRecord {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    environment_id: row.get(2)?,
+                    task_type: row.get(3)?,
+                    status: row.get(4)?,
+                    branch: row.get(5)?,
+                    commit_sha: row.get(6)?,
+                    artifact_id: row.get(7)?,
+                    operator: row.get(8)?,
+                    command_summary: row.get(9)?,
+                    exit_code: row.get(10)?,
+                    log_path: row.get(11)?,
+                    remote_version_before: row.get(12)?,
+                    remote_version_after: row.get(13)?,
+                    error_message: row.get(14)?,
+                    started_at: row.get(15)?,
+                    finished_at: row.get(16)?,
+                    duration_ms: row.get(17)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("未找到任务 `{task_id}`")))
+    }
+
+    pub fn list_dev_groups(&self) -> AppResult<Vec<DevGroup>> {
+        let conn = self.lock_conn()?;
+        let raw = Self::get_setting_raw(&conn, "dev_groups_json")?.unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str::<Vec<DevGroup>>(&raw).unwrap_or_default())
+    }
+
+    pub fn save_dev_group(&self, mut group: DevGroup) -> AppResult<Vec<DevGroup>> {
+        group.name = group.name.trim().to_string();
+        if group.name.is_empty() {
+            return Err(AppError::Validation("联调组合名称不能为空".into()));
+        }
+        if group.items.is_empty() {
+            return Err(AppError::Validation("请至少选择一个项目加入联调组合".into()));
+        }
+        if group.id.trim().is_empty() {
+            group.id = Uuid::new_v4().to_string();
+        } else if !is_safe_id(group.id.trim()) {
+            return Err(AppError::Validation("非法的联调组合 ID".into()));
+        } else {
+            group.id = group.id.trim().to_string();
+        }
+        for item in &mut group.items {
+            item.project_id = item.project_id.trim().to_string();
+            if !is_safe_id(&item.project_id) {
+                return Err(AppError::Validation("联调组合包含非法的项目 ID".into()));
+            }
+            if let Some(ref s) = item.script_name {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    item.script_name = None;
+                } else {
+                    item.script_name = Some(validate_script_name(trimmed)?);
+                }
+            }
+        }
+        let mut groups = self.list_dev_groups()?;
+        if let Some(existing) = groups.iter_mut().find(|g| g.id == group.id) {
+            *existing = group;
+        } else {
+            groups.push(group);
+        }
+        let json = serde_json::to_string(&groups)?;
+        let conn = self.lock_conn()?;
+        Self::set_setting_raw(&conn, "dev_groups_json", &json)?;
+        Ok(groups)
+    }
+
+    pub fn delete_dev_group(&self, group_id: &str) -> AppResult<Vec<DevGroup>> {
+        let mut groups = self.list_dev_groups()?;
+        groups.retain(|g| g.id != group_id.trim());
+        let json = serde_json::to_string(&groups)?;
+        let conn = self.lock_conn()?;
+        Self::set_setting_raw(&conn, "dev_groups_json", &json)?;
+        Ok(groups)
+    }
+
+    pub fn get_dev_default_scripts(&self) -> HashMap<String, String> {
+        let Ok(conn) = self.lock_conn() else {
+            return HashMap::new();
+        };
+        let raw = Self::get_setting_raw(&conn, "dev_default_scripts_json")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            return HashMap::new();
+        }
+        serde_json::from_str::<HashMap<String, String>>(&raw).unwrap_or_default()
+    }
+
+    pub fn set_dev_default_script(&self, project_id: &str, script_name: &str) -> AppResult<()> {
+        let safe_script = validate_script_name(script_name)?;
+        let mut map = self.get_dev_default_scripts();
+        map.insert(project_id.to_string(), safe_script);
+        let json = serde_json::to_string(&map)?;
+        let conn = self.lock_conn()?;
+        Self::set_setting_raw(&conn, "dev_default_scripts_json", &json)?;
+        Ok(())
+    }
+
     pub fn rebind_project_repo_path(
         &self,
         project_id: &str,
@@ -1782,7 +1931,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let branches_json = serde_json::to_string(branches)?;
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn()?;
             let dup_name: Option<String> = conn
                 .query_row(
                     "SELECT name FROM projects WHERE id != ?1 AND LOWER(repo_path) = LOWER(?2) LIMIT 1",
@@ -1942,7 +2091,7 @@ impl Database {
             prepared_servers.push((s.id, s.name, host, s.port, username, s.auth_type, enc_local, s.private_key_path, s.host_fingerprint, s.remark));
         }
 
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
 
         // Remap imported IDs -> local matched IDs so cross-machine shares stay consistent

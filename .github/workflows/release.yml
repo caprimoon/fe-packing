@@ -86,7 +86,7 @@ jobs:
               @{ name = "SHA256SUMS.txt"; size = $sumSize; browser_download_url = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt" }
             )
           }
-          @($currentRelease) | ConvertTo-Json -Depth 6 | Out-File -FilePath "release-assets/releases.json" -Encoding utf8
+          @($currentRelease) | ConvertTo-Json -AsArray -Depth 6 | Out-File -FilePath "release-assets/releases.json" -Encoding utf8
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
