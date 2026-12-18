@@ -13,7 +13,6 @@ import {
   RefreshCw,
   RotateCw,
   Search,
-  Square,
   Terminal,
   Trash2,
 } from 'lucide-vue-next'
@@ -498,7 +497,7 @@ function handleSaveGroup() {
             <Button
               size="sm"
               :variant="isActiveStatus(getStatus(proj.id)?.status) ? 'outline' : 'default'"
-              class="h-7 shrink-0 px-2.5 text-[11px]"
+              class="h-7 shrink-0 gap-1.5 px-2.5 text-[11px] leading-none"
               :class="
                 isActiveStatus(getStatus(proj.id)?.status)
                   ? 'border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive'
@@ -506,9 +505,12 @@ function handleSaveGroup() {
               "
               @click="handleStartOrStop(proj)"
             >
-              <Square v-if="isActiveStatus(getStatus(proj.id)?.status)" class="h-3 w-3" />
-              <Play v-else class="h-3 w-3" />
-              <span>{{ isActiveStatus(getStatus(proj.id)?.status) ? '停止' : '启动' }}</span>
+              <span
+                v-if="isActiveStatus(getStatus(proj.id)?.status)"
+                class="inline-block h-2.5 w-2.5 shrink-0 rounded-[2px] bg-current"
+              />
+              <Play v-else class="h-2.5 w-2.5 shrink-0 fill-current" />
+              <span class="leading-none">{{ isActiveStatus(getStatus(proj.id)?.status) ? '停止' : '启动' }}</span>
             </Button>
           </div>
         </div>
@@ -532,11 +534,11 @@ function handleSaveGroup() {
             v-if="runningList.length > 0"
             variant="outline"
             size="sm"
-            class="h-7 px-2.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+            class="h-7 gap-1.5 px-2.5 text-[11px] leading-none text-destructive hover:bg-destructive/10 hover:text-destructive"
             @click="emit('stop-all')"
           >
-            <Square class="h-3 w-3" />
-            <span>一键全部停止</span>
+            <span class="inline-block h-2.5 w-2.5 shrink-0 rounded-[2px] bg-current" />
+            <span class="leading-none">一键全部停止</span>
           </Button>
         </div>
 
@@ -581,28 +583,28 @@ function handleSaveGroup() {
               </Badge>
             </div>
 
-            <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-              <div class="min-w-0 flex-1 space-y-0.5">
-                <button
-                  v-if="item.status?.local_url"
-                  type="button"
-                  class="inline-flex max-w-full items-center gap-1 truncate font-mono text-primary hover:underline cursor-pointer"
-                  :title="`在浏览器打开 ${item.status.local_url}`"
-                  @click.stop="api.openExternalUrl(item.status.local_url)"
-                >
-                  <span class="truncate">{{ item.status.local_url }}</span>
-                  <ExternalLink class="h-3 w-3 shrink-0" />
-                </button>
-                <span v-else class="inline-flex items-center gap-1 text-muted-foreground">
-                  <Loader2 class="h-3 w-3 animate-spin" />
-                  <span>等待服务输出本地端口...</span>
-                </span>
+            <div class="space-y-1 text-[11px]">
+              <button
+                v-if="item.status?.local_url"
+                type="button"
+                class="inline-flex max-w-full items-center gap-1 truncate font-mono text-primary hover:underline cursor-pointer"
+                :title="`在浏览器打开 ${item.status.local_url}`"
+                @click.stop="api.openExternalUrl(item.status.local_url)"
+              >
+                <span class="truncate">{{ item.status.local_url }}</span>
+                <ExternalLink class="h-3 w-3 shrink-0" />
+              </button>
+              <div v-else class="inline-flex items-center gap-1 text-muted-foreground">
+                <Loader2 class="h-3 w-3 animate-spin" />
+                <span>等待服务输出本地端口...</span>
+              </div>
 
+              <div class="flex items-center justify-between gap-2 pt-0.5">
                 <div
                   v-if="item.status?.network_url"
-                  class="flex items-center gap-1 font-mono text-[10px] text-muted-foreground"
+                  class="flex min-w-0 flex-1 items-center gap-1 font-mono text-[10px] text-muted-foreground"
                 >
-                  <span class="truncate">{{ item.status.network_url }}</span>
+                  <span class="truncate" :title="item.status.network_url">{{ item.status.network_url }}</span>
                   <button
                     type="button"
                     class="shrink-0 hover:text-foreground cursor-pointer"
@@ -613,29 +615,30 @@ function handleSaveGroup() {
                     <Copy v-else class="h-2.5 w-2.5" />
                   </button>
                 </div>
-              </div>
+                <div v-else class="flex-1" />
 
-              <div class="flex shrink-0 items-center gap-1" @click.stop>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  class="h-6 px-2 text-[10px]"
-                  title="重启开发服务"
-                  @click="handleRestart(item.project.id)"
-                >
-                  <RotateCw class="h-2.5 w-2.5" />
-                  <span>重启</span>
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  class="h-6 px-2 text-[10px] text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  title="停止开发服务"
-                  @click="emit('stop', item.project.id)"
-                >
-                  <Square class="h-2.5 w-2.5" />
-                  <span>停</span>
-                </Button>
+                <div class="flex shrink-0 items-center gap-1" @click.stop>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    class="h-6 gap-1 px-2 text-[10px] leading-none"
+                    title="重启开发服务"
+                    @click="handleRestart(item.project.id)"
+                  >
+                    <RotateCw class="h-2.5 w-2.5 shrink-0" />
+                    <span class="leading-none">重启</span>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    class="h-6 gap-1 px-2 text-[10px] leading-none text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    title="停止开发服务"
+                    @click="emit('stop', item.project.id)"
+                  >
+                    <span class="inline-block h-2 w-2 shrink-0 rounded-[2px] bg-current" />
+                    <span class="leading-none">停止</span>
+                  </Button>
+                </div>
               </div>
             </div>
           </div>

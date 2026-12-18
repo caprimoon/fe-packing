@@ -44,6 +44,15 @@ pub fn strip_ansi_codes(raw: &str) -> String {
 }
 
 pub fn extract_dev_urls(line: &str) -> (Option<String>, Option<String>, Option<u16>) {
+    let lower_line = line.to_ascii_lowercase();
+    // Skip plugin/devtools inspector lines such as UnoCSS Inspector or Vite DevTools
+    if lower_line.contains("unocss")
+        || lower_line.contains("inspector")
+        || lower_line.contains("devtools")
+    {
+        return (None, None, None);
+    }
+
     let mut local_url: Option<String> = None;
     let mut network_url: Option<String> = None;
     let mut port: Option<u16> = None;
@@ -62,24 +71,36 @@ pub fn extract_dev_urls(line: &str) -> (Option<String>, Option<String>, Option<u
             continue;
         }
         let path_suffix = cap.get(4).map(|m| m.as_str()).unwrap_or("/");
+        let lower_path = path_suffix.to_ascii_lowercase();
+        if lower_path.contains("/__unocss")
+            || lower_path.contains("/__devtools")
+            || lower_path.contains("/__inspect")
+            || lower_path.contains("/__vite")
+        {
+            continue;
+        }
+
         let host_lower = host.to_ascii_lowercase();
         if host_lower == "localhost"
             || host_lower == "127.0.0.1"
             || host_lower == "0.0.0.0"
             || host_lower == "[::1]"
         {
-            let display_host = if host_lower == "0.0.0.0" || host_lower == "[::1]" {
-                "localhost"
-            } else {
-                host
-            };
+            // Default loopback address to 127.0.0.1 instead of localhost
             if local_url.is_none() {
-                local_url = Some(format!("{scheme}://{display_host}:{parsed_port}{path_suffix}"));
+                local_url = Some(format!("{scheme}://127.0.0.1:{parsed_port}{path_suffix}"));
             }
             if port.is_none() {
                 port = Some(parsed_port);
             }
         } else {
+            // Skip proxy fake-IP range (198.18.0.0/15) when capturing LAN network URL
+            if host_lower.starts_with("198.18.") || host_lower.starts_with("198.19.") {
+                if port.is_none() {
+                    port = Some(parsed_port);
+                }
+                continue;
+            }
             if network_url.is_none() {
                 network_url = Some(format!("{scheme}://{host}:{parsed_port}{path_suffix}"));
             }
@@ -330,20 +351,20 @@ impl DevServerManager {
                                 );
 
                                 let mut changed = false;
-                                if let Some(u) = local_u {
-                                    if entry.status.local_url.as_deref() != Some(u.as_str()) {
+                                if entry.status.local_url.is_none() {
+                                    if let Some(u) = local_u {
                                         entry.status.local_url = Some(u);
                                         changed = true;
                                     }
                                 }
-                                if let Some(nu) = net_u {
-                                    if entry.status.network_url.as_deref() != Some(nu.as_str()) {
+                                if entry.status.network_url.is_none() {
+                                    if let Some(nu) = net_u {
                                         entry.status.network_url = Some(nu);
                                         changed = true;
                                     }
                                 }
-                                if let Some(p) = port {
-                                    if entry.status.port != Some(p) {
+                                if entry.status.port.is_none() {
+                                    if let Some(p) = port {
                                         entry.status.port = Some(p);
                                         changed = true;
                                     }
@@ -572,9 +593,21 @@ mod tests {
     #[test]
     fn extracts_local_and_network_urls_from_dev_server_output() {
         let (local, net, port) = extract_dev_urls("  ➜  Local:   http://localhost:5173/");
-        assert_eq!(local.as_deref(), Some("http://localhost:5173/"));
+        assert_eq!(local.as_deref(), Some("http://127.0.0.1:5173/"));
         assert!(net.is_none());
         assert_eq!(port, Some(5173));
+
+        // Must ignore UnoCSS Inspector and fake-ip TUN addresses
+        let (uno_l, uno_n, uno_p) =
+            extract_dev_urls("  ➜  UnoCSS Inspector: http://localhost:5173/__unocss/");
+        assert!(uno_l.is_none());
+        assert!(uno_n.is_none());
+        assert!(uno_p.is_none());
+
+        let (fake_l, fake_n, fake_p) = extract_dev_urls("  ➜  Network: http://198.18.0.1:5173/");
+        assert!(fake_l.is_none());
+        assert!(fake_n.is_none());
+        assert_eq!(fake_p, Some(5173));
 
         let (local2, net2, port2) = extract_dev_urls("  - Network: http://10.20.30.40:8080/app/");
         assert!(local2.is_none());
@@ -582,7 +615,7 @@ mod tests {
         assert_eq!(port2, Some(8080));
 
         let (local3, _, port3) = extract_dev_urls("Listening on http://0.0.0.0:3000");
-        assert_eq!(local3.as_deref(), Some("http://localhost:3000/"));
+        assert_eq!(local3.as_deref(), Some("http://127.0.0.1:3000/"));
         assert_eq!(port3, Some(3000));
     }
 
