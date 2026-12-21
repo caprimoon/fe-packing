@@ -1434,8 +1434,80 @@ pub fn save_dev_group(state: State<'_, AppState>, group: DevGroup) -> AppResult<
 }
 
 #[tauri::command]
-pub fn delete_dev_group(state: State<'_, AppState>, group_id: String) -> AppResult<Vec<DevGroup>> {
+pub fn delete_dev_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    stop_running: Option<bool>,
+) -> AppResult<Vec<DevGroup>> {
+    let should_stop = stop_running.unwrap_or(true);
+    if should_stop {
+        let groups = state.db.list_dev_groups()?;
+        if let Some(group) = groups.into_iter().find(|g| g.id == group_id.trim()) {
+            let defaults = state.db.get_dev_default_scripts();
+            for item in group.items {
+                let Ok(proj) = state.db.get_project(&item.project_id) else {
+                    continue;
+                };
+                let default_script = defaults.get(&proj.id).map(String::as_str);
+                let st = state.dev_servers.get_status(&proj, default_script);
+                if st.status == "running" || st.status == "starting" {
+                    let app_s = app.clone();
+                    let app_l = app.clone();
+                    state.dev_servers.stop_project(
+                        &proj,
+                        default_script,
+                        move |next| {
+                            let _ = app_s.emit("dev-status-changed", next);
+                        },
+                        move |evt| {
+                            let _ = app_l.emit("dev-log", evt);
+                        },
+                    );
+                }
+            }
+        }
+    }
     state.db.delete_dev_group(&group_id)
+}
+
+#[tauri::command]
+pub fn stop_dev_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> AppResult<usize> {
+    let groups = state.db.list_dev_groups()?;
+    let group = groups
+        .into_iter()
+        .find(|g| g.id == group_id.trim())
+        .ok_or_else(|| AppError::NotFound(format!("未找到联调组合 `{group_id}`")))?;
+    let defaults = state.db.get_dev_default_scripts();
+    let mut stopped = 0usize;
+
+    for item in group.items {
+        let Ok(proj) = state.db.get_project(&item.project_id) else {
+            continue;
+        };
+        let default_script = defaults.get(&proj.id).map(String::as_str);
+        let st = state.dev_servers.get_status(&proj, default_script);
+        if st.status == "running" || st.status == "starting" {
+            let app_s = app.clone();
+            let app_l = app.clone();
+            state.dev_servers.stop_project(
+                &proj,
+                default_script,
+                move |next| {
+                    let _ = app_s.emit("dev-status-changed", next);
+                },
+                move |evt| {
+                    let _ = app_l.emit("dev-log", evt);
+                },
+            );
+            stopped += 1;
+        }
+    }
+    Ok(stopped)
 }
 
 #[tauri::command]

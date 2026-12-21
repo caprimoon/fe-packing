@@ -239,6 +239,7 @@ pub fn run() {
             commands::save_dev_group,
             commands::delete_dev_group,
             commands::start_dev_group,
+            commands::stop_dev_group,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FE Packing")

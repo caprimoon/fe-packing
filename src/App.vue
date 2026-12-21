@@ -135,7 +135,7 @@ const toastSuccessTarget = ref<{ projectId: string; environmentId: string } | nu
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.17')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.18')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -826,6 +826,19 @@ async function handleStartDevGroup(groupId: string) {
   }
 }
 
+async function handleStopDevGroup(groupId: string) {
+  toastError.value = null
+  try {
+    const count = await api.stopDevGroup(groupId)
+    if (count > 0) {
+      showSuccessToast(`已停止联调组合中的 ${count} 个本地开发服务`)
+    }
+    await refreshDevData()
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
 async function handleSaveDevGroup(group: DevGroup) {
   toastError.value = null
   try {
@@ -836,10 +849,14 @@ async function handleSaveDevGroup(group: DevGroup) {
   }
 }
 
-async function handleDeleteDevGroup(groupId: string) {
+async function handleDeleteDevGroup(groupId: string, stopRunning = true) {
   toastError.value = null
   try {
-    devGroups.value = await api.deleteDevGroup(groupId)
+    devGroups.value = await api.deleteDevGroup(groupId, stopRunning)
+    if (stopRunning) {
+      await refreshDevData()
+    }
+    showSuccessToast(stopRunning ? '已删除联调组合并停止组内运行中的服务' : '已删除联调组合')
   } catch (err) {
     toastError.value = String(err)
   }
@@ -1788,6 +1805,7 @@ async function handleViewTaskLog(task: TaskRecord) {
         @clear-logs="handleClearDevLogs"
         @ensure-logs-loaded="handleEnsureDevLogsLoaded"
         @start-group="handleStartDevGroup"
+        @stop-group="handleStopDevGroup"
         @save-group="handleSaveDevGroup"
         @delete-group="handleDeleteDevGroup"
       />

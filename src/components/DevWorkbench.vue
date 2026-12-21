@@ -51,8 +51,9 @@ const emit = defineEmits<{
   (e: 'clear-logs', projectId: string): void
   (e: 'ensure-logs-loaded', projectId: string): void
   (e: 'start-group', groupId: string): void
+  (e: 'stop-group', groupId: string): void
   (e: 'save-group', group: DevGroup): void
-  (e: 'delete-group', groupId: string): void
+  (e: 'delete-group', groupId: string, stopRunning: boolean): void
 }>()
 
 const selectedScripts = ref<Record<string, string>>({})
@@ -63,13 +64,17 @@ const copiedLogs = ref(false)
 const copiedUrlKey = ref<string | null>(null)
 const logViewportRef = ref<HTMLElement | null>(null)
 
-// Group editor dialog
+// Group editor & delete confirm dialogs
 const groupDialogOpen = ref(false)
 const editingGroupId = ref('')
 const groupNameInput = ref('')
 const groupSelectedProjectIds = ref<string[]>([])
 const groupScriptOverrides = ref<Record<string, string>>({})
 const groupError = ref<string | null>(null)
+
+const deleteGroupDialogOpen = ref(false)
+const deletingGroup = ref<DevGroup | null>(null)
+const deleteGroupStopRunning = ref(true)
 
 watch(
   () => props.devSummaries,
@@ -284,6 +289,48 @@ function toggleGroupProject(projectId: string, checked: boolean) {
   }
 }
 
+function getGroupMembers(group: DevGroup) {
+  return group.items
+    .map((item) => {
+      const proj = props.projects.find((p) => p.id === item.project_id)
+      if (!proj) return null
+      const status = getStatus(proj.id)
+      return {
+        project: proj,
+        scriptName: item.script_name || getEffectiveScript(proj.id),
+        status,
+        active: isActiveStatus(status?.status),
+      }
+    })
+    .filter((m): m is NonNullable<typeof m> => m !== null)
+}
+
+function getGroupStats(group: DevGroup) {
+  const members = getGroupMembers(group)
+  const total = members.length
+  const running = members.filter((m) => m.active).length
+  return {
+    members,
+    total,
+    running,
+    allRunning: total > 0 && running === total,
+    someRunning: running > 0 && running < total,
+  }
+}
+
+function openDeleteGroupConfirm(group: DevGroup) {
+  deletingGroup.value = group
+  deleteGroupStopRunning.value = true
+  deleteGroupDialogOpen.value = true
+}
+
+function confirmDeleteGroup() {
+  if (!deletingGroup.value) return
+  emit('delete-group', deletingGroup.value.id, deleteGroupStopRunning.value)
+  deleteGroupDialogOpen.value = false
+  deletingGroup.value = null
+}
+
 function handleSaveGroup() {
   const name = groupNameInput.value.trim()
   if (!name) {
@@ -340,41 +387,128 @@ function handleSaveGroup() {
           v-if="devGroups.length === 0"
           class="rounded-md border border-dashed border-border px-2.5 py-2 text-[11px] text-muted-foreground"
         >
-          常同时跑多个关联项目？点「新建」保存联调组合，一键拉起整套服务。
+          常同时跑多个关联项目？点「新建」保存联调组合，支持一键启动或停止整套服务。
         </div>
 
-        <div v-else class="flex flex-wrap gap-1.5">
+        <div v-else class="max-h-52 space-y-2 overflow-y-auto pr-0.5">
           <div
             v-for="g in devGroups"
             :key="g.id"
-            class="group inline-flex items-center rounded-md border border-primary/40 bg-accent/60 text-xs transition-colors hover:border-primary"
+            class="rounded-lg border p-2.5 space-y-2 transition-colors"
+            :class="
+              getGroupStats(g).allRunning
+                ? 'border-emerald-400/70 bg-emerald-500/5'
+                : getGroupStats(g).someRunning
+                  ? 'border-amber-400/70 bg-amber-500/5'
+                  : 'border-border bg-background'
+            "
           >
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-2 py-1 font-medium text-primary cursor-pointer"
-              :title="`一键启动「${g.name}」包含的 ${g.items.length} 个项目`"
-              @click="emit('start-group', g.id)"
-            >
-              <Play class="h-3 w-3 fill-current" />
-              <span class="max-w-32 truncate">{{ g.name }}</span>
-              <span class="font-mono text-[10px] opacity-80">({{ g.items.length }})</span>
-            </button>
-            <button
-              type="button"
-              class="px-1 py-1 text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 cursor-pointer"
-              title="编辑组合"
-              @click="openEditGroupDialog(g)"
-            >
-              <Pencil class="h-2.5 w-2.5" />
-            </button>
-            <button
-              type="button"
-              class="pr-1.5 pl-0.5 py-1 text-muted-foreground opacity-60 hover:text-destructive hover:opacity-100 cursor-pointer"
-              title="删除组合"
-              @click="emit('delete-group', g.id)"
-            >
-              <Trash2 class="h-2.5 w-2.5" />
-            </button>
+            <!-- Row 1: Group Name + Running Ratio + Edit/Delete -->
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                <span
+                  class="h-2 w-2 shrink-0 rounded-full"
+                  :class="
+                    getGroupStats(g).allRunning
+                      ? 'bg-emerald-500 animate-pulse'
+                      : getGroupStats(g).someRunning
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-muted-foreground/30'
+                  "
+                />
+                <span class="truncate text-xs font-semibold text-foreground" :title="g.name">
+                  {{ g.name }}
+                </span>
+                <span
+                  class="shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none"
+                  :class="
+                    getGroupStats(g).allRunning
+                      ? 'bg-emerald-500/15 text-emerald-700'
+                      : getGroupStats(g).someRunning
+                        ? 'bg-amber-500/15 text-amber-700'
+                        : 'bg-muted text-muted-foreground'
+                  "
+                >
+                  {{ getGroupStats(g).running }}/{{ getGroupStats(g).total }}
+                </span>
+              </div>
+
+              <div class="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  class="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer"
+                  title="编辑联调组合"
+                  @click="openEditGroupDialog(g)"
+                >
+                  <Pencil class="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive cursor-pointer"
+                  title="删除联调组合"
+                  @click="openDeleteGroupConfirm(g)"
+                >
+                  <Trash2 class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+
+            <!-- Row 2: Member Preview Pills -->
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="m in getGroupStats(g).members"
+                :key="m.project.id"
+                type="button"
+                class="inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none transition-colors cursor-pointer"
+                :class="
+                  m.active
+                    ? 'border-emerald-300 bg-emerald-500/10 text-emerald-800 hover:bg-emerald-500/20'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                "
+                :title="`${m.project.name} (${m.scriptName || 'dev'})`"
+                @click="
+                  () => {
+                    selectLogTab(m.project.id)
+                    emit('select-project', m.project.id)
+                  }
+                "
+              >
+                <span
+                  class="h-1.5 w-1.5 shrink-0 rounded-full"
+                  :class="m.active ? 'bg-emerald-500' : 'bg-muted-foreground/40'"
+                />
+                <span class="max-w-28 truncate">{{ m.project.name }}</span>
+                <span v-if="m.active && m.status?.port" class="font-mono text-emerald-700">
+                  :{{ m.status.port }}
+                </span>
+              </button>
+            </div>
+
+            <!-- Row 3: Explicit Start / Stop Actions -->
+            <div class="flex items-center justify-end gap-1.5 pt-0.5">
+              <Button
+                v-if="!getGroupStats(g).allRunning"
+                size="sm"
+                variant="default"
+                class="h-6 gap-1 px-2.5 text-[11px] leading-none"
+                @click="emit('start-group', g.id)"
+              >
+                <Play class="h-2.5 w-2.5 shrink-0 fill-current" />
+                <span class="leading-none">
+                  {{ getGroupStats(g).someRunning ? '启动其余' : '启动组合' }}
+                </span>
+              </Button>
+              <Button
+                v-if="getGroupStats(g).running > 0"
+                size="sm"
+                variant="outline"
+                class="h-6 gap-1 border-destructive/40 px-2.5 text-[11px] leading-none text-destructive hover:bg-destructive/10 hover:text-destructive"
+                @click="emit('stop-group', g.id)"
+              >
+                <span class="inline-block h-2 w-2 shrink-0 rounded-[2px] bg-current" />
+                <span class="leading-none">停止组合</span>
+              </Button>
+            </div>
           </div>
         </div>
       </div>
@@ -843,6 +977,53 @@ function handleSaveGroup() {
       <template #footer>
         <Button variant="outline" @click="groupDialogOpen = false">取消</Button>
         <Button variant="default" @click="handleSaveGroup">保存组合</Button>
+      </template>
+    </Dialog>
+
+    <!-- Delete Dev Group Confirm Dialog -->
+    <Dialog
+      v-model:open="deleteGroupDialogOpen"
+      title="确认删除联调组合"
+      description="删除组合配置不会影响项目本身与源码目录"
+      max-width-class="max-w-sm"
+    >
+      <div v-if="deletingGroup" class="space-y-3 text-xs">
+        <div>
+          确定删除联调组合「<strong>{{ deletingGroup.name }}</strong>」吗？
+        </div>
+
+        <div
+          v-if="getGroupStats(deletingGroup).running > 0"
+          class="rounded-md border border-amber-300 bg-amber-50 p-2.5 space-y-2 text-amber-900"
+        >
+          <div class="font-medium">
+            检测到该组合内有 {{ getGroupStats(deletingGroup).running }} 个开发服务正在运行：
+          </div>
+          <div class="flex flex-wrap gap-1">
+            <span
+              v-for="m in getGroupStats(deletingGroup).members.filter((x) => x.active)"
+              :key="m.project.id"
+              class="rounded border border-amber-300 bg-white/80 px-1.5 py-0.5 font-mono text-[10px]"
+            >
+              {{ m.project.name }}{{ m.status?.port ? `:${m.status.port}` : '' }}
+            </span>
+          </div>
+          <label class="flex items-center gap-2 cursor-pointer select-none text-[11px]">
+            <Checkbox v-model="deleteGroupStopRunning" />
+            <span>删除组合的同时自动停止上述运行中的开发服务</span>
+          </label>
+        </div>
+      </div>
+
+      <template #footer>
+        <Button variant="outline" @click="deleteGroupDialogOpen = false">取消</Button>
+        <Button variant="destructive" @click="confirmDeleteGroup">
+          {{
+            deletingGroup && getGroupStats(deletingGroup).running > 0 && deleteGroupStopRunning
+              ? '删除并停止服务'
+              : '确认删除'
+          }}
+        </Button>
       </template>
     </Dialog>
   </div>

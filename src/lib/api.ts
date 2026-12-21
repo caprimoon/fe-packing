@@ -261,8 +261,10 @@ export const api = {
     invoke<void>('clear_dev_server_logs', { projectId }),
   listDevGroups: () => invoke<DevGroup[]>('list_dev_groups'),
   saveDevGroup: (group: DevGroup) => invoke<DevGroup[]>('save_dev_group', { group }),
-  deleteDevGroup: (groupId: string) => invoke<DevGroup[]>('delete_dev_group', { groupId }),
+  deleteDevGroup: (groupId: string, stopRunning = true) =>
+    invoke<DevGroup[]>('delete_dev_group', { groupId, stopRunning }),
   startDevGroup: (groupId: string) => invoke<DevServerStatus[]>('start_dev_group', { groupId }),
+  stopDevGroup: (groupId: string) => invoke<number>('stop_dev_group', { groupId }),
   onDevStatusChanged: (cb: (status: DevServerStatus) => void): Promise<UnlistenFn> =>
     listen<DevServerStatus>('dev-status-changed', (e) => cb(e.payload)),
   onDevLog: (cb: (event: DevLogEvent) => void): Promise<UnlistenFn> =>
