@@ -135,7 +135,7 @@ const toastSuccessTarget = ref<{ projectId: string; environmentId: string } | nu
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.18')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.19')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {

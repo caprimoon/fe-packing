@@ -33,6 +33,40 @@ function effectiveBranch(env: EnvironmentRecord): string {
   return env.default_branch?.trim() || props.project?.default_branch?.trim() || ''
 }
 
+function shaMatches(a?: string | null, b?: string | null): boolean {
+  const x = a?.trim().toLowerCase()
+  const y = b?.trim().toLowerCase()
+  if (!x || !y) return false
+  return x === y || x.startsWith(y) || y.startsWith(x)
+}
+
+function envDriftState(env: EnvironmentRecord): 'drift' | 'synced' | 'unknown' {
+  const cur = env.last_remote_status?.current
+  if (!cur?.exists) return 'unknown'
+  const liveSha =
+    (cur.release && !cur.metadata_tampered
+      ? cur.release.commit_sha || cur.release.commit_short_sha
+      : null) ||
+    cur.detected_commit_sha ||
+    cur.matched_commit_short_sha
+  if (!liveSha) return 'unknown'
+  const branchName = effectiveBranch(env)
+  if (!branchName) return 'unknown'
+  const branchInfo = props.project?.last_branches?.find((b) => b.name === branchName)
+  if (!branchInfo?.commit_sha) return 'unknown'
+  return shaMatches(branchInfo.commit_sha, liveSha) ? 'synced' : 'drift'
+}
+
+function envLiveShortSha(env: EnvironmentRecord): string | null {
+  const cur = env.last_remote_status?.current
+  if (!cur?.exists) return null
+  if (cur.release && !cur.metadata_tampered) {
+    return cur.release.commit_short_sha || cur.release.commit_sha?.slice(0, 9) || null
+  }
+  const fallback = cur.detected_commit_sha || cur.matched_commit_short_sha
+  return fallback ? fallback.slice(0, 9) : null
+}
+
 function serverName(serverId: string | null): string {
   if (!serverId) return '未绑定服务器'
   return props.servers.find((s) => s.id === serverId)?.name ?? '未知服务器'
@@ -152,6 +186,21 @@ function serverName(serverId: string | null): string {
                 <XCircle v-else-if="runningByEnv[env.id].state === 'failed'" class="h-2.5 w-2.5" />
                 <span>{{ runningByEnv[env.id].label }}</span>
               </span>
+              <span
+                v-else-if="envDriftState(env) === 'drift'"
+                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                title="该环境默认分支的最新提交与线上当前版本不一致，建议重新构建发布"
+              >
+                <span class="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                <span>待更新</span>
+              </span>
+              <span
+                v-else-if="envDriftState(env) === 'synced'"
+                class="inline-flex shrink-0 items-center rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700"
+                title="线上当前版本与该环境默认分支最新提交一致"
+              >
+                已最新
+              </span>
             </div>
             <div class="mt-1 flex flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">
               <span>{{ env.script_name }}</span>
@@ -191,8 +240,12 @@ function serverName(serverId: string | null): string {
         <div class="mt-2 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
           <span class="truncate">{{ serverName(env.server_id) }}</span>
           <div class="flex shrink-0 items-center gap-1">
-            <span v-if="env.last_remote_status?.current?.release" class="font-mono text-primary">
-              {{ env.last_remote_status.current.release.commit_short_sha }}
+            <span
+              v-if="envLiveShortSha(env)"
+              class="font-mono"
+              :class="envDriftState(env) === 'drift' ? 'font-semibold text-amber-700' : 'text-primary'"
+            >
+              {{ envLiveShortSha(env) }}
             </span>
             <Badge
               v-if="env.is_prod"

@@ -184,6 +184,119 @@ function isLiveRemoteArtifact(art: ArtifactRecord): boolean {
   )
 }
 
+const liveRemoteCommit = computed<{
+  sha: string
+  shortSha: string
+  branch: string | null
+} | null>(() => {
+  const cur = remoteCurrent.value
+  if (!cur?.exists) return null
+  if (remoteRelease.value && !cur.metadata_tampered) {
+    const sha = remoteRelease.value.commit_sha || remoteRelease.value.commit_short_sha
+    if (sha) {
+      return {
+        sha,
+        shortSha: remoteRelease.value.commit_short_sha || sha.slice(0, 9),
+        branch: remoteRelease.value.branch || null,
+      }
+    }
+  }
+  const fallbackSha = cur.detected_commit_sha || cur.matched_commit_short_sha
+  if (fallbackSha) {
+    return {
+      sha: fallbackSha,
+      shortSha: fallbackSha.slice(0, 9),
+      branch: cur.detected_branch || cur.matched_branch || null,
+    }
+  }
+  return null
+})
+
+const latestMatchingBranchArtifact = computed<ArtifactRecord | null>(() => {
+  const b = props.branch
+  if (!b) return null
+  return (
+    props.artifacts.find(
+      (art) =>
+        art.branch === b.name &&
+        (commitShaMatches(art.commit_sha, b.commit_sha) || art.commit_short_sha === b.short_sha),
+    ) ?? null
+  )
+})
+
+type VersionDriftKind = 'unknown' | 'synced' | 'unbuilt' | 'pending_deploy' | 'branch_diff'
+
+const versionDrift = computed<{
+  kind: VersionDriftKind
+  liveShortSha: string
+  liveBranch: string | null
+  branchShortSha: string
+  branchName: string
+  matchingArtifact: ArtifactRecord | null
+}>(() => {
+  const b = props.branch
+  const live = liveRemoteCommit.value
+  if (!b || !live) {
+    return {
+      kind: 'unknown',
+      liveShortSha: '',
+      liveBranch: null,
+      branchShortSha: b?.short_sha ?? '',
+      branchName: b?.name ?? '',
+      matchingArtifact: null,
+    }
+  }
+  const shaMatches = commitShaMatches(b.commit_sha, live.sha)
+  const branchDiffers = Boolean(live.branch && live.branch !== b.name)
+  const matching = latestMatchingBranchArtifact.value
+
+  if (shaMatches && !branchDiffers) {
+    return {
+      kind: 'synced',
+      liveShortSha: live.shortSha,
+      liveBranch: live.branch,
+      branchShortSha: b.short_sha,
+      branchName: b.name,
+      matchingArtifact: matching,
+    }
+  }
+  if (branchDiffers && !shaMatches) {
+    return {
+      kind: 'branch_diff',
+      liveShortSha: live.shortSha,
+      liveBranch: live.branch,
+      branchShortSha: b.short_sha,
+      branchName: b.name,
+      matchingArtifact: matching,
+    }
+  }
+  if (matching) {
+    return {
+      kind: 'pending_deploy',
+      liveShortSha: live.shortSha,
+      liveBranch: live.branch,
+      branchShortSha: b.short_sha,
+      branchName: b.name,
+      matchingArtifact: matching,
+    }
+  }
+  return {
+    kind: 'unbuilt',
+    liveShortSha: live.shortSha,
+    liveBranch: live.branch,
+    branchShortSha: b.short_sha,
+    branchName: b.name,
+    matchingArtifact: null,
+  }
+})
+
+const hasVersionDrift = computed(
+  () =>
+    versionDrift.value.kind === 'unbuilt' ||
+    versionDrift.value.kind === 'pending_deploy' ||
+    versionDrift.value.kind === 'branch_diff',
+)
+
 const isBuilding = computed(() => props.busy && props.activeTaskType === 'build')
 const isDeploying = computed(() => props.busy && props.activeTaskType === 'deploy')
 const isRollingBack = computed(() => props.busy && props.activeTaskType === 'rollback')
@@ -215,6 +328,13 @@ const canRollback = computed(() => {
     (remoteStatus.value?.previous?.exists ?? false)
   )
 })
+
+function handleQuickDeployLatestArtifact() {
+  const art = versionDrift.value.matchingArtifact
+  if (!art) return
+  emit('select-artifact', art.id)
+  emit('request-deploy', art)
+}
 
 function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
   if (t === 'build') return '构建'
@@ -417,6 +537,109 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
         </div>
       </div>
 
+      <!-- Scheme 1: Dynamic Branch-vs-Live Version Drift Banner (visible only when mismatched) -->
+      <div
+        v-if="hasVersionDrift && branch"
+        class="flex flex-wrap items-center justify-between gap-2.5 border-b px-5 py-2 text-xs"
+        :class="
+          versionDrift.kind === 'pending_deploy'
+            ? 'border-blue-200 bg-blue-50/90 text-blue-950'
+            : 'border-amber-300 bg-amber-50/95 text-amber-950'
+        "
+      >
+        <div class="flex min-w-0 flex-1 items-start gap-2">
+          <AlertTriangle
+            v-if="versionDrift.kind !== 'pending_deploy'"
+            class="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+          />
+          <Rocket v-else class="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+          <div class="min-w-0 space-y-0.5">
+            <div class="font-semibold leading-snug">
+              <template v-if="versionDrift.kind === 'pending_deploy'">
+                已构建最新提交
+                <code class="rounded bg-blue-100 px-1 py-0.5 font-mono text-[11px] text-blue-900">{{
+                  versionDrift.branchShortSha
+                }}</code>
+                ，尚未部署到线上（当前线上
+                <code class="rounded bg-blue-100/70 px-1 py-0.5 font-mono text-[11px]">{{
+                  versionDrift.liveShortSha
+                }}</code>
+                ）
+              </template>
+              <template v-else-if="versionDrift.kind === 'branch_diff'">
+                分支不一致：当前选定
+                <code class="rounded bg-amber-200/70 px-1 py-0.5 font-mono text-[11px]">{{
+                  versionDrift.branchName
+                }} @ {{ versionDrift.branchShortSha }}</code>
+                ，线上运行的是
+                <code class="rounded bg-amber-200/50 px-1 py-0.5 font-mono text-[11px]">{{
+                  versionDrift.liveBranch
+                }} @ {{ versionDrift.liveShortSha }}</code>
+              </template>
+              <template v-else>
+                当前分支有新提交尚未构建：
+                <code class="rounded bg-amber-200/70 px-1 py-0.5 font-mono text-[11px]">{{
+                  versionDrift.branchName
+                }} @ {{ versionDrift.branchShortSha }}</code>
+                ≠ 线上
+                <code class="rounded bg-amber-200/50 px-1 py-0.5 font-mono text-[11px]">{{
+                  versionDrift.liveShortSha
+                }}</code>
+              </template>
+            </div>
+            <div
+              class="truncate text-[11px]"
+              :class="versionDrift.kind === 'pending_deploy' ? 'text-blue-800/90' : 'text-amber-800/90'"
+              :title="branch.subject"
+            >
+              <template v-if="versionDrift.kind === 'pending_deploy'">
+                无需重复打包，可直接点击右侧按钮将最新构建产物发布到 {{ environment.display_name }}。
+              </template>
+              <template v-else>
+                最新提交：{{ branch.subject }}（{{ branch.author }}）
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-2">
+          <Button
+            v-if="versionDrift.kind === 'pending_deploy' && versionDrift.matchingArtifact"
+            variant="default"
+            size="sm"
+            class="h-7 px-3 text-[11px]"
+            :disabled="busy || !!sameProjectBusyForDeploy || !environment.server_id || !environment.remote_dir"
+            @click="handleQuickDeployLatestArtifact"
+          >
+            <Rocket class="h-3 w-3" />
+            <span>直接部署 {{ versionDrift.branchShortSha }}</span>
+          </Button>
+          <Button
+            v-else-if="versionDrift.matchingArtifact"
+            variant="default"
+            size="sm"
+            class="h-7 px-3 text-[11px]"
+            :disabled="busy || !!sameProjectBusyForDeploy || !environment.server_id || !environment.remote_dir"
+            @click="handleQuickDeployLatestArtifact"
+          >
+            <Rocket class="h-3 w-3" />
+            <span>部署 {{ versionDrift.branchShortSha }}</span>
+          </Button>
+          <Button
+            v-else
+            variant="default"
+            size="sm"
+            class="h-7 bg-amber-600 px-3 text-[11px] text-white hover:bg-amber-700"
+            :disabled="busy || !!sameProjectBusyForBuild || isProjectUnbound || !branch"
+            @click="emit('start-build')"
+          >
+            <Loader2 v-if="isBuilding" class="h-3 w-3 animate-spin" />
+            <Hammer v-else class="h-3 w-3" />
+            <span>{{ isBuilding ? '正在构建...' : `立即构建 ${versionDrift.branchShortSha}` }}</span>
+          </Button>
+        </div>
+      </div>
+
       <!-- Workspace Tab -->
       <div v-if="activeTab === 'workspace'" class="flex-1 overflow-y-auto p-5 space-y-4">
         <!-- Unbound Local Repo Directory Banner -->
@@ -597,6 +820,11 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
                 <Button
                   v-else
                   variant="default"
+                  :class="
+                    versionDrift.kind === 'unbuilt' || versionDrift.kind === 'branch_diff'
+                      ? 'ring-2 ring-amber-400/70'
+                      : ''
+                  "
                   :disabled="busy || !!sameProjectBusyForBuild || isProjectUnbound || !branch"
                   @click="emit('start-build')"
                 >
@@ -606,7 +834,9 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
                     {{
                       sameProjectBusyForBuild
                         ? `等待 ${sameProjectBusyForBuild.environmentName} 完成...`
-                        : '开始构建'
+                        : versionDrift.kind === 'unbuilt'
+                          ? '构建新提交'
+                          : '开始构建'
                     }}
                   </span>
                 </Button>
@@ -666,12 +896,51 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
               </div>
             </div>
 
-            <div class="mt-3 rounded-md border border-border bg-muted/40 p-3 text-xs space-y-1.5">
-              <div class="flex items-center justify-between">
+            <div
+              class="mt-3 rounded-md border p-3 text-xs space-y-1.5 transition-colors"
+              :class="
+                versionDrift.kind === 'unbuilt' || versionDrift.kind === 'branch_diff'
+                  ? 'border-amber-300 bg-amber-50/50'
+                  : versionDrift.kind === 'pending_deploy'
+                    ? 'border-blue-300/80 bg-blue-50/40'
+                    : 'border-border bg-muted/40'
+              "
+            >
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <span class="text-muted-foreground">构建分支 / SHA</span>
-                <span v-if="branch" class="font-mono font-medium text-foreground">
-                  {{ branch.name }} @ {{ branch.short_sha }}
-                </span>
+                <div v-if="branch" class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-mono font-medium text-foreground">
+                    {{ branch.name }} @ {{ branch.short_sha }}
+                  </span>
+                  <Badge
+                    v-if="versionDrift.kind === 'unbuilt'"
+                    variant="warning"
+                    class="px-1.5 py-0 text-[10px]"
+                  >
+                    新提交 · 未构建
+                  </Badge>
+                  <Badge
+                    v-else-if="versionDrift.kind === 'branch_diff'"
+                    variant="warning"
+                    class="px-1.5 py-0 text-[10px]"
+                  >
+                    跨分支
+                  </Badge>
+                  <Badge
+                    v-else-if="versionDrift.kind === 'pending_deploy'"
+                    variant="default"
+                    class="px-1.5 py-0 text-[10px]"
+                  >
+                    已构建 · 待发布
+                  </Badge>
+                  <Badge
+                    v-else-if="versionDrift.kind === 'synced'"
+                    variant="success"
+                    class="px-1.5 py-0 text-[10px]"
+                  >
+                    与线上一致
+                  </Badge>
+                </div>
                 <span v-else class="text-amber-600">请先选择或拉取分支</span>
               </div>
               <div v-if="branch" class="truncate text-[11px] text-muted-foreground" :title="branch.subject">
@@ -770,6 +1039,14 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
                     >
                       线上版本
                     </Badge>
+                    <Badge
+                      v-if="isLiveRemoteArtifact(art) && hasVersionDrift && !isLatestBranchArtifact(art)"
+                      variant="warning"
+                      class="text-[10px]"
+                      :title="`当前分支已推进至 ${versionDrift.branchShortSha}，该线上版本非最新提交`"
+                    >
+                      非最新提交
+                    </Badge>
                   </div>
                   <span class="shrink-0 text-[11px] text-muted-foreground">
                     {{ formatTime(art.built_at) }}
@@ -827,6 +1104,45 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
               </Button>
             </div>
 
+            <!-- Version comparison notice inside Card 2 -->
+            <div
+              v-if="selectedArtifact && versionDrift.kind !== 'unknown'"
+              class="mt-3 rounded-md border px-3 py-2 text-[11px]"
+              :class="
+                isLiveRemoteArtifact(selectedArtifact) && hasVersionDrift
+                  ? versionDrift.kind === 'pending_deploy'
+                    ? 'border-blue-200 bg-blue-50/70 text-blue-900'
+                    : 'border-amber-300 bg-amber-50/80 text-amber-900'
+                  : !isLiveRemoteArtifact(selectedArtifact)
+                    ? 'border-blue-200 bg-blue-50/70 text-blue-900'
+                    : 'border-emerald-200 bg-emerald-50/70 text-emerald-800'
+              "
+            >
+              <template v-if="isLiveRemoteArtifact(selectedArtifact) && (versionDrift.kind === 'unbuilt' || versionDrift.kind === 'branch_diff')">
+                当前选中的待部署产物 <code class="font-mono font-semibold">{{ selectedArtifact.commit_short_sha }}</code> 已是线上旧版，但分支最新为
+                <code class="font-mono font-semibold">{{ versionDrift.branchShortSha }}</code>，请先在左侧重新构建。
+              </template>
+              <template v-else-if="isLiveRemoteArtifact(selectedArtifact) && versionDrift.kind === 'pending_deploy' && versionDrift.matchingArtifact">
+                分支最新提交 <code class="font-mono font-semibold">{{ versionDrift.branchShortSha }}</code> 已构建完成，
+                <button
+                  type="button"
+                  class="font-semibold underline hover:text-blue-700 cursor-pointer"
+                  @click="emit('select-artifact', versionDrift.matchingArtifact.id)"
+                >
+                  点此切换选中最新产物
+                </button>
+                即可发布。
+              </template>
+              <template v-else-if="!isLiveRemoteArtifact(selectedArtifact)">
+                将从线上 <code class="font-mono font-semibold">{{ versionDrift.liveShortSha }}</code> 更新至待部署产物
+                <code class="font-mono font-semibold">{{ selectedArtifact.commit_short_sha }}</code>
+                <span v-if="isLatestBranchArtifact(selectedArtifact)">（分支最新提交）</span>。
+              </template>
+              <template v-else>
+                线上当前版本与当前分支最新提交一致，无需重复发布。
+              </template>
+            </div>
+
             <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <!-- Pending Artifact Box -->
               <div class="rounded-md border border-border bg-muted/30 p-3 text-xs space-y-1.5">
@@ -868,24 +1184,41 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
               </div>
 
               <!-- Live Remote Box -->
-              <div class="rounded-md border border-border bg-muted/30 p-3 text-xs space-y-1.5">
+              <div
+                class="rounded-md border p-3 text-xs space-y-1.5"
+                :class="
+                  hasVersionDrift
+                    ? 'border-amber-300/90 bg-amber-50/40'
+                    : 'border-border bg-muted/30'
+                "
+              >
                 <div class="flex items-center justify-between gap-1.5">
                   <span class="text-[11px] font-semibold text-emerald-700">线上当前版本</span>
-                  <Badge
-                    v-if="remoteCurrent?.metadata_tampered"
-                    variant="warning"
-                    class="px-1 py-0 text-[10px]"
-                    title="远端实际 index.html 或文件数量与 .fe-packing-release.json 记录不符，可能已被外部工具覆盖"
-                  >
-                    已被外部覆盖
-                  </Badge>
-                  <Badge
-                    v-else-if="!remoteRelease && (remoteCurrent?.detected_commit_sha || remoteCurrent?.matched_commit_short_sha)"
-                    variant="outline"
-                    class="px-1 py-0 text-[10px] border-blue-300 text-blue-700 bg-blue-50"
-                  >
-                    {{ remoteCurrent?.detected_commit_sha ? '嵌入版本标识' : '内容指纹匹配' }}
-                  </Badge>
+                  <div class="flex items-center gap-1">
+                    <Badge
+                      v-if="hasVersionDrift"
+                      variant="warning"
+                      class="px-1 py-0 text-[10px]"
+                      :title="`当前分支为 ${versionDrift.branchName} @ ${versionDrift.branchShortSha}`"
+                    >
+                      落后分支
+                    </Badge>
+                    <Badge
+                      v-if="remoteCurrent?.metadata_tampered"
+                      variant="warning"
+                      class="px-1 py-0 text-[10px]"
+                      title="远端实际 index.html 或文件数量与 .fe-packing-release.json 记录不符，可能已被外部工具覆盖"
+                    >
+                      已被外部覆盖
+                    </Badge>
+                    <Badge
+                      v-else-if="!remoteRelease && (remoteCurrent?.detected_commit_sha || remoteCurrent?.matched_commit_short_sha)"
+                      variant="outline"
+                      class="px-1 py-0 text-[10px] border-blue-300 text-blue-700 bg-blue-50"
+                    >
+                      {{ remoteCurrent?.detected_commit_sha ? '嵌入版本标识' : '内容指纹匹配' }}
+                    </Badge>
+                  </div>
                 </div>
 
                 <!-- Case 1: Valid FE Packing metadata (not tampered) -->
