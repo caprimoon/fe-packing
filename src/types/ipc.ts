@@ -48,6 +48,8 @@ export interface ProjectScanResult {
   detection_reason: string
   lockfiles: string[]
   has_multiple_lockfiles: boolean
+  tracked_lockfiles: string[]
+  lockfile_mismatch_warning: string | null
   is_git_repo: boolean
   remotes: string[]
   default_remote: string
@@ -65,6 +67,7 @@ export interface ProjectRecord {
   remote_name: string
   package_manager: 'pnpm' | 'npm' | string
   detected_package_manager: string
+  allow_lockfile_fallback: boolean
   default_branch: string
   last_branches: BranchInfo[]
   last_fetched_at: string | null
@@ -200,6 +203,7 @@ export interface SaveProjectWithEnvsInput {
   remote_name: string
   package_manager: string
   detected_package_manager: string
+  allow_lockfile_fallback?: boolean
   default_branch: string
   branches: BranchInfo[]
   environments: EnvironmentInput[]
@@ -301,6 +305,7 @@ export interface EnvTaskSession {
   startedAt: number
   finishedAt?: number | null
   unreadResult: 'success' | 'failed' | 'cancelled' | null
+  strictLockfileBlockedReason?: string | null
   logs: TaskLogEvent[]
   isHistoryView?: boolean
 }

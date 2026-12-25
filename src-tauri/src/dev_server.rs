@@ -285,19 +285,9 @@ impl DevServerManager {
         let _ = db.set_dev_default_script(&project.id, &safe_script);
 
         let node_options = resolve_node_options_from_db(db);
-        let program = if cfg!(windows) {
-            if project.package_manager == "npm" {
-                "npm.cmd"
-            } else {
-                "pnpm.cmd"
-            }
-        } else if project.package_manager == "npm" {
-            "npm"
-        } else {
-            "pnpm"
-        };
+        let program = crate::builder::resolve_pkg_executable(&project.package_manager);
 
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::new(&program);
         cmd.current_dir(&repo_path)
             .args(["run", &safe_script])
             .stdin(Stdio::null())

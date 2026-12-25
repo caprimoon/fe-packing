@@ -5,6 +5,7 @@ import {
   FolderOpen,
   SearchCheck,
   AlertCircle,
+  AlertTriangle,
   ShieldAlert,
   Loader2,
   SlidersHorizontal,
@@ -46,6 +47,7 @@ interface BatchCustomConfig {
   name: string
   remoteName: string
   packageManager: string
+  allowLockfileFallback: boolean
   defaultBranch: string
   scriptRows: ScriptSelectionRow[]
 }
@@ -69,8 +71,23 @@ const scanResult = ref<ProjectScanResult | null>(null)
 const projectName = ref('')
 const remoteName = ref('origin')
 const packageManager = ref('pnpm')
+const allowLockfileFallback = ref(false)
 const defaultBranch = ref('master')
 const scriptRows = ref<ScriptSelectionRow[]>([])
+
+const liveLockfileWarning = computed(() => {
+  const res = scanResult.value
+  if (!res || !res.is_git_repo) return null
+  const expectedLock = packageManager.value === 'npm' ? 'package-lock.json' : 'pnpm-lock.yaml'
+  const tracked = res.tracked_lockfiles ?? []
+  if (!tracked.includes(expectedLock)) {
+    if (tracked.length > 0) {
+      return `锁文件错位：当前选择了 ${packageManager.value}，但 Git 仓库未跟踪 ${expectedLock}（已跟踪：${tracked.join('、')}）。默认严格模式下隔离 worktree 构建会中止，建议切换包管理器或补交 ${expectedLock}。`
+    }
+    return `Git 仓库未跟踪任何锁文件（${expectedLock} 缺失或被 .gitignore 忽略）。默认严格模式下隔离 worktree 构建会中止，建议在仓库提交锁文件，或勾选下方「允许非严格锁文件降级」。`
+  }
+  return res.lockfile_mismatch_warning ?? null
+})
 
 // Batch-project state
 const batchRows = ref<BatchProjectRow[]>([])
@@ -120,6 +137,7 @@ watch(open, async (isOpen) => {
     projectName.value = ''
     remoteName.value = 'origin'
     packageManager.value = 'pnpm'
+    allowLockfileFallback.value = false
     defaultBranch.value = 'master'
   }
 })
@@ -161,6 +179,7 @@ function loadSingleProject(
   projectName.value = existingProj?.name ?? res.package_name
   remoteName.value = existingProj?.remote_name ?? res.default_remote
   packageManager.value = existingProj?.package_manager ?? res.detected_package_manager
+  allowLockfileFallback.value = existingProj?.allow_lockfile_fallback ?? false
   defaultBranch.value = existingProj?.default_branch ?? res.default_branch
 
   const existingMap = new Map((existingEnvs ?? []).map((e) => [e.script_name, e]))
@@ -239,6 +258,7 @@ function enterSingleFromBatch(row: BatchProjectRow) {
     projectName.value = row.customConfig.name
     remoteName.value = row.customConfig.remoteName
     packageManager.value = row.customConfig.packageManager
+    allowLockfileFallback.value = row.customConfig.allowLockfileFallback
     defaultBranch.value = row.customConfig.defaultBranch
     scriptRows.value = row.customConfig.scriptRows.map((r) => ({ ...r }))
   } else {
@@ -268,6 +288,7 @@ function applySingleBackToBatch() {
       name: projectName.value.trim() || scanResult.value.package_name,
       remoteName: remoteName.value,
       packageManager: packageManager.value,
+      allowLockfileFallback: allowLockfileFallback.value,
       defaultBranch: defaultBranch.value,
       scriptRows: scriptRows.value.map((r) => ({ ...r })),
     }
@@ -307,6 +328,7 @@ async function handleSaveSingle() {
       remote_name: remoteName.value,
       package_manager: packageManager.value,
       detected_package_manager: scanResult.value.detected_package_manager,
+      allow_lockfile_fallback: allowLockfileFallback.value,
       default_branch: defaultBranch.value,
       branches: scanResult.value.branches,
       environments: selected.map((r, idx) => ({
@@ -351,6 +373,7 @@ async function handleSaveBatch() {
           remote_name: cfg.remoteName,
           package_manager: cfg.packageManager,
           detected_package_manager: s.detected_package_manager,
+          allow_lockfile_fallback: cfg.allowLockfileFallback,
           default_branch: cfg.defaultBranch,
           branches: s.branches,
           environments: selected.map((r, idx) => ({
@@ -375,6 +398,7 @@ async function handleSaveBatch() {
         remote_name: s.default_remote,
         package_manager: s.detected_package_manager,
         detected_package_manager: s.detected_package_manager,
+        allow_lockfile_fallback: false,
         default_branch: s.default_branch,
         branches: s.branches,
         environments: envs.map((sc, idx) => ({
@@ -505,6 +529,17 @@ async function handleSaveBatch() {
                   <Badge v-if="row.customConfig" variant="default" class="text-[10px]">
                     已精细配置
                   </Badge>
+                  <Badge v-if="row.customConfig?.allowLockfileFallback" variant="warning" class="text-[10px]">
+                    允许降级锁
+                  </Badge>
+                  <Badge
+                    v-if="row.scan.lockfile_mismatch_warning"
+                    variant="warning"
+                    class="text-[10px]"
+                    :title="row.scan.lockfile_mismatch_warning"
+                  >
+                    锁文件需确认
+                  </Badge>
                   <Badge v-if="row.alreadyExists" variant="success" class="text-[10px]">
                     已添加
                   </Badge>
@@ -574,6 +609,16 @@ async function handleSaveBatch() {
               <option value="npm">npm</option>
             </select>
             <p class="text-[10px] text-muted-foreground">{{ scanResult.detection_reason }}</p>
+            <p v-if="scanResult.is_git_repo" class="text-[10px] text-muted-foreground">
+              Git 已跟踪锁文件：
+              <span class="font-mono text-foreground">
+                {{
+                  scanResult.tracked_lockfiles && scanResult.tracked_lockfiles.length > 0
+                    ? scanResult.tracked_lockfiles.join(', ')
+                    : '无'
+                }}
+              </span>
+            </p>
           </div>
 
           <div class="space-y-1">
@@ -598,6 +643,35 @@ async function handleSaveBatch() {
                 {{ b.name }} ({{ b.short_sha }})
               </option>
             </select>
+          </div>
+
+          <div
+            v-if="liveLockfileWarning"
+            class="sm:col-span-2 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+          >
+            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span>{{ liveLockfileWarning }}</span>
+          </div>
+
+          <div class="sm:col-span-2 flex items-start justify-between gap-3 rounded-md border border-border bg-card px-3 py-2.5">
+            <label class="flex items-start gap-2.5 cursor-pointer">
+              <Checkbox v-model="allowLockfileFallback" class="mt-0.5" />
+              <div class="space-y-0.5">
+                <div class="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <span>允许非严格锁文件降级</span>
+                  <Badge
+                    :variant="allowLockfileFallback ? 'warning' : 'outline'"
+                    class="px-1.5 py-0 text-[10px]"
+                  >
+                    {{ allowLockfileFallback ? '已开启 · 有漂移风险' : '默认关闭 · 严格模式' }}
+                  </Badge>
+                </div>
+                <p class="text-[11px] text-muted-foreground">
+                  默认强制严格锁定（<code class="font-mono">pnpm --frozen-lockfile</code> /
+                  <code class="font-mono">npm ci</code>）。仅在老项目未提交锁文件或锁文件暂未同步时手动开启，开启后允许在隔离 worktree 内降级安装，但可能导致依赖版本漂移。
+                </p>
+              </div>
+            </label>
           </div>
         </div>
 

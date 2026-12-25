@@ -184,6 +184,7 @@ pub fn run() {
             commands::rebind_project_repo_path,
             commands::auto_bind_unbound_projects,
             commands::set_project_pinned,
+            commands::set_project_lockfile_fallback,
             commands::refresh_project_branches,
             commands::read_project_branches,
             commands::pull_project_branch,

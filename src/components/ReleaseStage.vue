@@ -15,6 +15,7 @@ import {
   Hammer,
   History,
   Loader2,
+  Lock,
   RefreshCw,
   RotateCcw,
   Rocket,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
+import Dialog from '@/components/ui/Dialog.vue'
 import TerminalDrawer from '@/components/TerminalDrawer.vue'
 import type {
   ArtifactRecord,
@@ -77,6 +79,7 @@ const props = defineProps<{
   buildNodeMemoryMb?: number
   detectedNodeMemoryMb?: number | null
   detectedNodeMemorySource?: string
+  strictLockfileBlockedReason?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -102,7 +105,22 @@ const emit = defineEmits<{
   (e: 'rebind-project', project: ProjectRecord): void
   (e: 'auto-bind-projects'): void
   (e: 'open-storage'): void
+  (e: 'toggle-lockfile-fallback', allow: boolean): void
+  (e: 'retry-build-with-fallback'): void
+  (e: 'rescan-project', project: ProjectRecord): void
 }>()
+
+const lockfileConfirmMode = ref<'project' | 'once' | null>(null)
+
+function confirmLockfileFallbackAction() {
+  const mode = lockfileConfirmMode.value
+  lockfileConfirmMode.value = null
+  if (mode === 'project') {
+    emit('toggle-lockfile-fallback', true)
+  } else if (mode === 'once') {
+    emit('retry-build-with-fallback')
+  }
+}
 
 const activeTab = ref<'workspace' | 'history'>('workspace')
 
@@ -870,6 +888,41 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
               </button>
             </div>
 
+            <!-- Actionable banner when strict lockfile check blocked the build -->
+            <div
+              v-if="strictLockfileBlockedReason && !busy"
+              class="mt-3 rounded-md border border-red-300 bg-red-50/90 px-3 py-2.5 text-[11px] text-red-900 space-y-2"
+            >
+              <div class="flex items-start gap-2">
+                <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <div class="space-y-1">
+                  <div class="font-semibold text-red-950">严格锁文件校验已中止本次构建</div>
+                  <p class="leading-relaxed text-red-900/90">{{ strictLockfileBlockedReason }}</p>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="h-7 border-red-300 bg-white text-[11px] text-red-900 hover:bg-red-100"
+                  @click="emit('rescan-project', project)"
+                >
+                  <RefreshCw class="h-3 w-3" />
+                  <span>重扫 / 切包管理器</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="h-7 border-amber-400 bg-amber-50 text-[11px] text-amber-900 hover:bg-amber-100"
+                  :disabled="!branch || !!sameProjectBusyForBuild"
+                  @click="lockfileConfirmMode = 'once'"
+                >
+                  <AlertTriangle class="h-3 w-3" />
+                  <span>仅本次降级重试</span>
+                </Button>
+              </div>
+            </div>
+
             <!-- Warning banner when local/remote branch is out of sync -->
             <div
               v-if="branch && hasBranchDiff"
@@ -988,6 +1041,47 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
                         : '跟随系统 / 注册表'
                   }}
                 </button>
+              </div>
+              <div class="flex items-center justify-between gap-2 text-[11px]">
+                <span class="text-muted-foreground">锁文件策略</span>
+                <div class="flex items-center gap-1.5">
+                  <Badge
+                    v-if="!project.allow_lockfile_fallback"
+                    variant="outline"
+                    class="px-1.5 py-0 text-[10px] border-emerald-300/80 bg-emerald-50/70 text-emerald-800"
+                  >
+                    <Lock class="mr-0.5 h-2.5 w-2.5" />
+                    严格模式
+                  </Badge>
+                  <Badge
+                    v-else
+                    variant="warning"
+                    class="px-1.5 py-0 text-[10px]"
+                  >
+                    <AlertTriangle class="mr-0.5 h-2.5 w-2.5" />
+                    允许非严格降级
+                  </Badge>
+                  <button
+                    v-if="!project.allow_lockfile_fallback"
+                    type="button"
+                    class="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-amber-50 hover:text-amber-900 transition-colors cursor-pointer"
+                    :disabled="busy"
+                    title="为该项目显式开启非严格锁文件降级（允许无锁或锁过期时降级安装）"
+                    @click="lockfileConfirmMode = 'project'"
+                  >
+                    开启降级
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="rounded px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-50 font-medium transition-colors cursor-pointer"
+                    :disabled="busy"
+                    title="关闭降级开关，恢复默认严格锁文件校验"
+                    @click="emit('toggle-lockfile-fallback', false)"
+                  >
+                    恢复严格
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1439,5 +1533,46 @@ function taskTypeLabel(t: 'build' | 'deploy' | 'rollback'): string {
         />
       </div>
     </div>
+
+    <Dialog
+      :open="lockfileConfirmMode !== null"
+      :title="
+        lockfileConfirmMode === 'once'
+          ? '确认仅本次以非严格锁文件模式重试'
+          : '确认开启项目级非严格锁文件降级'
+      "
+      :description="
+        lockfileConfirmMode === 'once'
+          ? '本次构建将临时允许在缺锁或锁不同步时降级安装依赖，不会修改项目默认的严格模式设置'
+          : '开启后该项目在缺少锁文件或锁文件过期时会自动降级安装依赖（改动仅限隔离 worktree，不污染本地仓库）'
+      "
+      max-width-class="max-w-md"
+      @update:open="(v) => { if (!v) lockfileConfirmMode = null }"
+    >
+      <div class="space-y-2.5 text-xs">
+        <div class="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900">
+          <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <div class="space-y-1">
+            <div class="font-semibold">注意：非严格安装存在依赖版本漂移风险</div>
+            <p class="leading-relaxed">
+              当锁文件缺失或与 <code class="font-mono">package.json</code> 不同步时，包管理器会按语义化版本区间（如 <code class="font-mono">^</code>）重新解析上游新版本，可能导致构建异常或与本地行为不一致。
+            </p>
+          </div>
+        </div>
+        <div
+          v-if="environment?.is_prod"
+          class="flex items-start gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-red-900"
+        >
+          <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+          <span>当前为 <strong>正式/生产环境</strong>，强烈建议优先在仓库中提交完整同步的锁文件后再打包发布。</span>
+        </div>
+      </div>
+      <template #footer>
+        <Button variant="outline" @click="lockfileConfirmMode = null">取消</Button>
+        <Button variant="default" @click="confirmLockfileFallbackAction">
+          {{ lockfileConfirmMode === 'once' ? '确认本次降级重试' : '确认开启项目降级' }}
+        </Button>
+      </template>
+    </Dialog>
   </main>
 </template>

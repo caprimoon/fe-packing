@@ -123,6 +123,15 @@ pub fn update_project_settings(
 }
 
 #[tauri::command]
+pub fn set_project_lockfile_fallback(
+    state: State<'_, AppState>,
+    project_id: String,
+    allow: bool,
+) -> AppResult<ProjectRecord> {
+    state.db.set_project_lockfile_fallback(&project_id, allow)
+}
+
+#[tauri::command]
 pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
     if state.locks.is_project_busy(&project_id) {
         return Err(AppError::Validation(
@@ -769,6 +778,7 @@ pub async fn start_build(
     environment_id: String,
     branch_name: String,
     commit_sha: String,
+    allow_lockfile_fallback_override: Option<bool>,
 ) -> AppResult<(TaskRecord, ArtifactRecord)> {
     let project = state.db.get_project(&project_id)?;
     if is_unbound_repo_path(&project.repo_path) {
@@ -798,6 +808,7 @@ pub async fn start_build(
             &branch_name,
             &commit_sha,
             &operator,
+            allow_lockfile_fallback_override,
             Some(&build_cancels),
             move |task_id, log_path| {
                 let app_handle = app.clone();

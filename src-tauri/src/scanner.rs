@@ -1,5 +1,5 @@
 use crate::error::{AppError, AppResult};
-use crate::git_ops::{is_git_repo, list_branches, list_remotes};
+use crate::git_ops::{is_git_repo, list_branches, list_remotes, list_tracked_lockfiles};
 use crate::models::{DevScriptInfo, ProjectScanResult, ScannedScript};
 use crate::validators::{derive_default_env_label, suggest_is_prod};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -128,9 +128,22 @@ pub fn scan_project_dir(dir: &Path) -> AppResult<ProjectScanResult> {
         lockfiles.push("yarn.lock".to_string());
     }
 
+    let is_git = is_git_repo(dir);
+    let tracked_lockfiles = if is_git {
+        list_tracked_lockfiles(dir)
+    } else {
+        Vec::new()
+    };
+
     let has_multiple_lockfiles = lockfiles.len() > 1;
-    let (detected_package_manager, detection_reason) =
-        detect_package_manager(dir, package_manager_field.as_deref(), &lockfiles);
+    let (detected_package_manager, detection_reason, lockfile_mismatch_warning) =
+        detect_package_manager(
+            dir,
+            package_manager_field.as_deref(),
+            &lockfiles,
+            is_git,
+            &tracked_lockfiles,
+        );
 
     // Extract build and build:* scripts in deterministic order
     let mut scripts = Vec::new();
@@ -164,7 +177,6 @@ pub fn scan_project_dir(dir: &Path) -> AppResult<ProjectScanResult> {
         }
     }
 
-    let is_git = is_git_repo(dir);
     let remotes = if is_git {
         list_remotes(dir)
     } else {
@@ -202,6 +214,8 @@ pub fn scan_project_dir(dir: &Path) -> AppResult<ProjectScanResult> {
         detection_reason,
         lockfiles,
         has_multiple_lockfiles,
+        tracked_lockfiles,
+        lockfile_mismatch_warning,
         is_git_repo: is_git,
         remotes,
         default_remote,
@@ -277,33 +291,135 @@ fn detect_package_manager(
     dir: &Path,
     pkg_mgr_field: Option<&str>,
     lockfiles: &[String],
-) -> (String, String) {
+    is_git: bool,
+    tracked_lockfiles: &[String],
+) -> (String, String, Option<String>) {
+    let has_tracked_pnpm = tracked_lockfiles.iter().any(|l| l == "pnpm-lock.yaml");
+    let has_tracked_npm = tracked_lockfiles.iter().any(|l| l == "package-lock.json");
+    let has_local_pnpm =
+        dir.join("node_modules").join(".pnpm").exists() || lockfiles.iter().any(|l| l == "pnpm-lock.yaml");
+    let has_local_npm = dir.join("node_modules").join(".package-lock.json").exists()
+        || lockfiles.iter().any(|l| l == "package-lock.json");
+
     if let Some(field) = pkg_mgr_field {
         let lower = field.trim().to_lowercase();
-        if lower.starts_with("pnpm") {
+        if lower.starts_with("pnpm") || lower.starts_with("npm") {
+            let detected = if lower.starts_with("npm") { "npm" } else { "pnpm" };
+            let expected_lock = if detected == "npm" {
+                "package-lock.json"
+            } else {
+                "pnpm-lock.yaml"
+            };
+            let warning = if is_git && !tracked_lockfiles.iter().any(|l| l == expected_lock) {
+                if tracked_lockfiles.is_empty() {
+                    Some(format!(
+                        "packageManager 指定为 {detected}，但 Git 仓库未跟踪 {expected_lock}；默认严格模式下 worktree 构建将被阻断，建议提交 {expected_lock}"
+                    ))
+                } else {
+                    Some(format!(
+                        "packageManager 指定为 {detected}，但 Git 仓库未跟踪 {expected_lock}（当前仅跟踪：{}）；默认严格模式下 worktree 构建将被阻断",
+                        tracked_lockfiles.join("、")
+                    ))
+                }
+            } else {
+                None
+            };
             return (
-                "pnpm".to_string(),
+                detected.to_string(),
                 format!("package.json packageManager 字段指定为 `{field}`"),
-            );
-        }
-        if lower.starts_with("npm") {
-            return (
-                "npm".to_string(),
-                format!("package.json packageManager 字段指定为 `{field}`"),
+                warning,
             );
         }
     }
+
+    // For Git repositories, trust Git-tracked lockfiles first because isolated worktree builds
+    // only check out tracked files and cannot see gitignored local lockfiles.
+    if is_git {
+        if has_tracked_pnpm && !has_tracked_npm {
+            let warning = if dir.join("node_modules").join(".package-lock.json").exists()
+                && !dir.join("node_modules").join(".pnpm").exists()
+            {
+                Some(
+                    "检测到本地 node_modules 由 npm 安装，但 Git 仓库仅跟踪了 pnpm-lock.yaml，已优先按 Git 锁文件识别为 pnpm"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            return (
+                "pnpm".to_string(),
+                "Git 已跟踪 pnpm-lock.yaml（隔离 worktree 构建可严格锁定）".to_string(),
+                warning,
+            );
+        }
+        if has_tracked_npm && !has_tracked_pnpm {
+            let warning = if has_local_pnpm {
+                Some(
+                    "检测到本地存在未提交的 pnpm 依赖/锁文件，但 Git 仓库仅跟踪了 package-lock.json（pnpm-lock.yaml 未跟踪或被忽略）；已优先按 Git 锁文件识别为 npm 以避免 worktree 无锁漂移"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            return (
+                "npm".to_string(),
+                "Git 已跟踪 package-lock.json（隔离 worktree 构建可严格锁定）".to_string(),
+                warning,
+            );
+        }
+        if has_tracked_pnpm && has_tracked_npm {
+            if dir.join("node_modules").join(".pnpm").exists() {
+                return (
+                    "pnpm".to_string(),
+                    "Git 同时跟踪了多个锁文件，结合本地 node_modules/.pnpm 优先匹配 pnpm".to_string(),
+                    None,
+                );
+            }
+            if dir.join("node_modules").join(".package-lock.json").exists() {
+                return (
+                    "npm".to_string(),
+                    "Git 同时跟踪了多个锁文件，结合本地 node_modules/.package-lock.json 优先匹配 npm"
+                        .to_string(),
+                    None,
+                );
+            }
+            return (
+                "pnpm".to_string(),
+                "Git 同时跟踪了多个锁文件，优先匹配 pnpm-lock.yaml（可在项目中手动切换）"
+                    .to_string(),
+                None,
+            );
+        }
+    }
+
+    let untracked_warning = if is_git {
+        if has_local_pnpm || has_local_npm {
+            Some(
+                "本地目录存在锁文件，但 Git 仓库未跟踪任何锁文件（可能被 .gitignore 忽略）；默认严格模式下 worktree 构建将被阻断，建议取消忽略并提交锁文件，或显式开启非严格降级"
+                    .to_string(),
+            )
+        } else {
+            Some(
+                "Git 仓库未跟踪任何锁文件（pnpm-lock.yaml / package-lock.json）；默认严格模式下 worktree 构建将被阻断，建议提交锁文件，或显式开启非严格降级"
+                    .to_string(),
+            )
+        }
+    } else {
+        None
+    };
 
     if dir.join("node_modules").join(".pnpm").exists() {
         return (
             "pnpm".to_string(),
             "检测到本地 node_modules/.pnpm 目录（当前依赖由 pnpm 安装）".to_string(),
+            untracked_warning,
         );
     }
     if dir.join("node_modules").join(".package-lock.json").exists() {
         return (
             "npm".to_string(),
             "检测到本地 node_modules/.package-lock.json（当前依赖由 npm 安装）".to_string(),
+            untracked_warning,
         );
     }
 
@@ -313,13 +429,21 @@ fn detect_package_manager(
         } else {
             "检测到 pnpm-lock.yaml"
         };
-        return ("pnpm".to_string(), reason.to_string());
+        return ("pnpm".to_string(), reason.to_string(), untracked_warning);
     }
     if lockfiles.iter().any(|l| l == "package-lock.json") {
-        return ("npm".to_string(), "检测到 package-lock.json".to_string());
+        return (
+            "npm".to_string(),
+            "检测到 package-lock.json".to_string(),
+            untracked_warning,
+        );
     }
 
-    ("pnpm".to_string(), "未检测到锁文件，默认使用 pnpm".to_string())
+    (
+        "pnpm".to_string(),
+        "未检测到锁文件，默认使用 pnpm".to_string(),
+        untracked_warning,
+    )
 }
 
 #[cfg(test)]
@@ -402,5 +526,89 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].package_name, "app-alpha");
         assert_eq!(found[1].package_name, "app-beta");
+    }
+
+    #[test]
+    fn git_repo_prefers_tracked_lockfile_over_ignored_local_pnpm() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("air-factory-web");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let git_ok = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-b", "master"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test User"]);
+
+        std::fs::write(root.join(".gitignore"), "node_modules\npnpm-lock.yaml\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"air-factory-web","scripts":{"build:207":"vite build --mode 207"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package-lock.json"),
+            r#"{"name":"air-factory-web","lockfileVersion":3,"packages":{}}"#,
+        )
+        .unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init with tracked package-lock"]);
+
+        // Simulate local developer having run pnpm (creating ignored pnpm-lock.yaml + node_modules/.pnpm)
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        std::fs::create_dir_all(root.join("node_modules").join(".pnpm")).unwrap();
+
+        let res = scan_project_dir(&root).unwrap();
+        assert!(res.is_git_repo);
+        assert_eq!(res.tracked_lockfiles, vec!["package-lock.json".to_string()]);
+        assert_eq!(res.detected_package_manager, "npm");
+        assert!(
+            res.lockfile_mismatch_warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("package-lock.json"),
+            "expected mismatch warning, got: {:?}",
+            res.lockfile_mismatch_warning
+        );
+    }
+
+    #[test]
+    fn git_repo_warns_when_no_lockfile_is_tracked() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("no-lock-web");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let git_ok = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-b", "master"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test User"]);
+
+        std::fs::write(root.join(".gitignore"), "pnpm-lock.yaml\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"no-lock-web","scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init without lockfiles"]);
+
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        let res = scan_project_dir(&root).unwrap();
+        assert!(res.tracked_lockfiles.is_empty());
+        assert!(res.lockfile_mismatch_warning.is_some());
     }
 }

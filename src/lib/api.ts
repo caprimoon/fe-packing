@@ -65,6 +65,8 @@ export const api = {
     invoke<AutoBindResult>('auto_bind_unbound_projects', { parentDir }),
   setProjectPinned: (projectId: string, pinned: boolean) =>
     invoke<ProjectRecord>('set_project_pinned', { projectId, pinned }),
+  setProjectLockfileFallback: (projectId: string, allow: boolean) =>
+    invoke<ProjectRecord>('set_project_lockfile_fallback', { projectId, allow }),
   refreshProjectBranches: (projectId: string) =>
     invoke<BranchRefreshResult>('refresh_project_branches', { projectId }),
   readProjectBranches: (projectId: string) =>
@@ -140,12 +142,14 @@ export const api = {
     environmentId: string,
     branchName: string,
     commitSha: string,
+    allowLockfileFallbackOverride?: boolean | null,
   ) =>
     invoke<[TaskRecord, ArtifactRecord]>('start_build', {
       projectId,
       environmentId,
       branchName,
       commitSha,
+      allowLockfileFallbackOverride: allowLockfileFallbackOverride ?? null,
     }),
   cancelBuild: (projectId: string) => invoke<boolean>('cancel_build', { projectId }),
   listArtifacts: (projectId: string, environmentId?: string | null) =>

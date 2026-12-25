@@ -62,6 +62,10 @@ pub struct ProjectScanResult {
     pub detection_reason: String,
     pub lockfiles: Vec<String>,
     pub has_multiple_lockfiles: bool,
+    #[serde(default)]
+    pub tracked_lockfiles: Vec<String>,
+    #[serde(default)]
+    pub lockfile_mismatch_warning: Option<String>,
     pub is_git_repo: bool,
     pub remotes: Vec<String>,
     pub default_remote: String,
@@ -81,6 +85,8 @@ pub struct ProjectRecord {
     pub remote_name: String,
     pub package_manager: String,
     pub detected_package_manager: String,
+    #[serde(default)]
+    pub allow_lockfile_fallback: bool,
     pub default_branch: String,
     pub last_branches: Vec<BranchInfo>,
     pub last_fetched_at: Option<String>,
@@ -253,6 +259,8 @@ pub struct SaveProjectWithEnvsInput {
     pub remote_name: String,
     pub package_manager: String,
     pub detected_package_manager: String,
+    #[serde(default)]
+    pub allow_lockfile_fallback: bool,
     pub default_branch: String,
     pub branches: Vec<BranchInfo>,
     pub environments: Vec<EnvironmentInput>,
@@ -392,6 +400,8 @@ pub struct ExportProjectEntry {
     pub remote_name: String,
     pub package_manager: String,
     pub detected_package_manager: String,
+    #[serde(default)]
+    pub allow_lockfile_fallback: bool,
     pub default_branch: String,
 }
 

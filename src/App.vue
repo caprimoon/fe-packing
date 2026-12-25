@@ -135,7 +135,7 @@ const toastSuccessTarget = ref<{ projectId: string; environmentId: string } | nu
 const appSettings = ref<AppSettings | null>(null)
 const versionInfo = ref<AppVersionInfo | null>(null)
 const updateCheckResult = ref<UpdateCheckResult | null>(null)
-const appVersion = computed(() => versionInfo.value?.version ?? '1.0.19')
+const appVersion = computed(() => versionInfo.value?.version ?? '1.0.20')
 const hasAppUpdate = computed(() => updateCheckResult.value?.has_update ?? false)
 const dismissedUpdateTag = ref<string | null>(null)
 const showUpdateBanner = computed(() => {
@@ -1227,7 +1227,24 @@ function openEditEnv(env: EnvironmentRecord) {
   editEnvOpen.value = true
 }
 
-async function handleStartBuild() {
+async function handleToggleLockfileFallback(allow: boolean) {
+  const proj = selectedProject.value
+  if (!proj) return
+  toastError.value = null
+  try {
+    const updated = await api.setProjectLockfileFallback(proj.id, allow)
+    projects.value = projects.value.map((p) => (p.id === updated.id ? updated : p))
+    if (allow) {
+      showSuccessToast(`已为「${proj.name}」开启非严格锁文件降级（存在依赖漂移风险）`, 4000)
+    } else {
+      showSuccessToast(`已为「${proj.name}」恢复严格锁文件模式`, 3000)
+    }
+  } catch (err) {
+    toastError.value = String(err)
+  }
+}
+
+async function handleStartBuild(allowLockfileFallbackOverride?: boolean) {
   if (!selectedProject.value || !selectedEnvironment.value || !selectedBranch.value) return
   const proj = selectedProject.value
   const env = selectedEnvironment.value
@@ -1245,7 +1262,9 @@ async function handleStartBuild() {
     projectName: proj.name,
     environmentName: env.display_name,
     taskType: 'build',
-    label: `BUILD · ${proj.name} (${env.script_name}) @ ${branch.name} (${branch.short_sha})`,
+    label: `BUILD · ${proj.name} (${env.script_name}) @ ${branch.name} (${branch.short_sha})${
+      allowLockfileFallbackOverride ? ' [临时降级]' : ''
+    }`,
     running: true,
     stopping: false,
     status: null,
@@ -1253,13 +1272,20 @@ async function handleStartBuild() {
     startedAt: Date.now(),
     finishedAt: null,
     unreadResult: null,
+    strictLockfileBlockedReason: null,
     logs: [],
   }
   envSessions.value[env.id] = session
 
   let outcomeStatus: 'success' | 'failed' | 'cancelled' = 'failed'
   try {
-    const [, art] = await api.startBuild(proj.id, env.id, branch.name, branch.commit_sha)
+    const [, art] = await api.startBuild(
+      proj.id,
+      env.id,
+      branch.name,
+      branch.commit_sha,
+      allowLockfileFallbackOverride ?? null,
+    )
     outcomeStatus = 'success'
     const isHere = selectedProjectId.value === proj.id && selectedEnvironmentId.value === env.id
     if (isHere) {
@@ -1282,6 +1308,16 @@ async function handleStartBuild() {
       )
     } else {
       outcomeStatus = 'failed'
+      const strictMarkerIdx = errText.indexOf('LOCKFILE_STRICT_BLOCKED:')
+      if (strictMarkerIdx >= 0) {
+        const cleanReason = errText
+          .slice(strictMarkerIdx + 'LOCKFILE_STRICT_BLOCKED:'.length)
+          .trim()
+        const s = envSessions.value[env.id]
+        if (s) {
+          s.strictLockfileBlockedReason = cleanReason || errText
+        }
+      }
       showErrorToast(`${proj.name} / ${env.display_name} 构建失败：${errText}`, {
         projectId: proj.id,
         environmentId: env.id,
@@ -1859,10 +1895,14 @@ async function handleViewTaskLog(task: TaskRecord) {
         :build-node-memory-mb="appSettings?.build_node_memory_mb ?? 0"
         :detected-node-memory-mb="appSettings?.detected_node_memory_mb ?? null"
         :detected-node-memory-source="appSettings?.detected_node_memory_source ?? ''"
+        :strict-lockfile-blocked-reason="currentEnvSession?.strictLockfileBlockedReason ?? null"
         @select-branch="(name) => (selectedBranchName = name)"
         @refresh-branches="handleRefreshBranches"
         @pull-branch="handleSyncBranchRequest"
-        @start-build="handleStartBuild"
+        @start-build="() => handleStartBuild()"
+        @retry-build-with-fallback="() => handleStartBuild(true)"
+        @toggle-lockfile-fallback="handleToggleLockfileFallback"
+        @rescan-project="openRescanProject"
         @cancel-build="handleCancelCurrentEnvBuild"
         @cancel-terminal-build="handleCancelTerminalBuild"
         @select-terminal-tab="handleSelectTerminalTab"

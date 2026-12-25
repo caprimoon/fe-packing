@@ -117,9 +117,17 @@ function serverName(serverId: string | null): string {
 
     <div v-if="project" class="border-b border-border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
       <div class="flex items-center justify-between gap-1.5">
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5 min-w-0">
           <span>包管理器</span>
           <Badge variant="outline" class="font-mono uppercase">{{ project.package_manager }}</Badge>
+          <Badge
+            v-if="project.allow_lockfile_fallback"
+            variant="warning"
+            class="px-1 py-0 text-[10px]"
+            title="当前项目已显式开启非严格锁文件降级（存在依赖漂移风险，建议补交锁文件后恢复严格模式）"
+          >
+            非严格锁
+          </Badge>
         </div>
         <button
           v-if="!projectUnbound"

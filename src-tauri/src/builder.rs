@@ -1,6 +1,9 @@
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::git_ops::{prepare_isolated_worktree, resolve_commit_meta};
+use crate::git_ops::{
+    clean_untracked_lockfiles, list_tracked_lockfiles, prepare_isolated_worktree,
+    resolve_commit_meta,
+};
 use crate::locks::TaskLocks;
 use crate::models::{
     ArtifactFileEntry, ArtifactManifest, ArtifactRecord, TaskLogEvent, TaskRecord,
@@ -30,6 +33,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub const BUILD_CANCELLED_CODE: &str = "BUILD_CANCELLED";
+pub const LOCKFILE_STRICT_BLOCKED_CODE: &str = "LOCKFILE_STRICT_BLOCKED";
 
 #[derive(Clone, Default)]
 pub struct BuildCancelToken {
@@ -232,6 +236,7 @@ fn cleanup_cancelled_build<S: LogSink>(state: &BuildCleanupState, sink: &S) {
             "-e",
             ".fe-packing-lockhash",
         ]);
+        let _ = clean_untracked_lockfiles(wt_dir);
         sink.log("warn", "已清理隔离工作树中的临时构建文件");
     }
 }
@@ -338,6 +343,7 @@ pub fn run_build_task<S: LogSink + 'static>(
     branch_name: &str,
     commit_sha: &str,
     operator: &str,
+    allow_lockfile_fallback_override: Option<bool>,
     cancel_registry: Option<&BuildCancelRegistry>,
     sink_factory: impl FnOnce(&str, &Path) -> AppResult<Arc<S>>,
 ) -> AppResult<(TaskRecord, ArtifactRecord)> {
@@ -424,6 +430,13 @@ pub fn run_build_task<S: LogSink + 'static>(
         partial_bundle_dir: None,
     };
 
+    let (allow_lockfile_fallback, fallback_source) = match allow_lockfile_fallback_override {
+        Some(true) => (true, "本次构建临时允许非严格降级"),
+        Some(false) => (false, "本次构建强制严格锁文件"),
+        None if project.allow_lockfile_fallback => (true, "项目已显式开启非严格锁文件降级"),
+        None => (false, "默认严格锁文件模式"),
+    };
+
     let result = execute_build_steps(
         db,
         paths,
@@ -431,6 +444,8 @@ pub fn run_build_task<S: LogSink + 'static>(
         &project.name,
         &repo_path,
         &project.package_manager,
+        allow_lockfile_fallback,
+        fallback_source,
         &env.id,
         &env.display_name,
         &script_name,
@@ -548,6 +563,8 @@ fn execute_build_steps<S: LogSink>(
     project_name: &str,
     repo_path: &Path,
     package_manager: &str,
+    allow_lockfile_fallback: bool,
+    fallback_source: &str,
     environment_id: &str,
     environment_name: &str,
     script_name: &str,
@@ -639,16 +656,61 @@ fn execute_build_steps<S: LogSink>(
         ),
     }
 
-    // Dependency check: install when node_modules is missing or lockfile/package.json changed.
-    // Prefer strict lockfile install (`pnpm install --frozen-lockfile` / `npm ci`); if it fails
-    // specifically due to an outdated lockfile, warn loudly and auto-fallback inside the isolated worktree.
+    // Dependency check: enforce strict lockfile install (`pnpm install --frozen-lockfile` / `npm ci`)
+    // by default. Non-strict fallback (outdated or missing lockfile) runs ONLY when explicitly opted in.
+    if allow_lockfile_fallback {
+        sink.log(
+            "warn",
+            &format!("⚠ 锁文件策略：允许非严格降级（来源：{fallback_source}，存在依赖漂移风险）"),
+        );
+    } else {
+        sink.log(
+            "system",
+            &format!("锁文件策略：严格模式（来源：{fallback_source}）"),
+        );
+    }
+
+    // Remove any untracked/gitignored leftover lockfiles in the worktree so lockfile detection
+    // reflects strictly what is committed in the target commit.
+    let cleaned_untracked = clean_untracked_lockfiles(&wt_dir);
+    if !cleaned_untracked.is_empty() {
+        sink.log(
+            "warn",
+            &format!(
+                "已清理隔离工作树中未被 Git 跟踪的遗留锁文件：{}",
+                cleaned_untracked.join(", ")
+            ),
+        );
+    }
+    let tracked_lockfiles = list_tracked_lockfiles(&wt_dir);
+
     let lockfile_name = if package_manager == "npm" {
         "package-lock.json"
     } else {
         "pnpm-lock.yaml"
     };
     let lock_path = wt_dir.join(lockfile_name);
-    let current_lock_hash = if lock_path.exists() {
+    let strict_lockfile_install = lock_path.exists();
+
+    if !strict_lockfile_install && !allow_lockfile_fallback {
+        let reason = if !tracked_lockfiles.is_empty() {
+            format!(
+                "严格锁文件校验失败：当前项目配置为 `{package_manager}`，但该 commit 中未提交 `{lockfile_name}`（检测到 Git 已跟踪：{}）。建议点击「重扫」切换包管理器，或将 `{lockfile_name}` 提交到 Git；如确需临时兼容，可显式开启「允许非严格锁文件降级」后重试",
+                tracked_lockfiles.join("、")
+            )
+        } else {
+            format!(
+                "严格锁文件校验失败：该 commit 中未提交 `{lockfile_name}`（Git 仓库未跟踪任何锁文件），已中止构建以防依赖版本漂移。建议在仓库生成并提交 `{lockfile_name}`；如确需临时兼容，可显式开启「允许非严格锁文件降级」后重试"
+            )
+        };
+        sink.log("warn", &format!("⚠ {reason}"));
+        return Err((
+            None,
+            AppError::Build(format!("{LOCKFILE_STRICT_BLOCKED_CODE}: {reason}")),
+        ));
+    }
+
+    let current_lock_hash = if strict_lockfile_install {
         sha256_file(&lock_path).map_err(|e| (None, e))?
     } else {
         "no-lockfile".to_string()
@@ -661,92 +723,139 @@ fn execute_build_steps<S: LogSink>(
     let (strict_marker, fallback_marker) =
         compute_dependency_markers(package_manager, &current_lock_hash, &current_pkg_hash);
 
-    if node_modules_exists && prev_marker.as_deref() == Some(strict_marker.as_str()) {
+    if strict_lockfile_install
+        && node_modules_exists
+        && prev_marker.as_deref() == Some(strict_marker.as_str())
+    {
         sink.log("system", "依赖与锁文件校验一致，跳过依赖安装");
-    } else if node_modules_exists && prev_marker.as_deref() == Some(fallback_marker.as_str()) {
+    } else if allow_lockfile_fallback
+        && node_modules_exists
+        && prev_marker.as_deref() == Some(fallback_marker.as_str())
+    {
         sink.log(
             "warn",
             &format!(
-                "⚠ 依赖与清单校验一致，跳过依赖安装（当前依赖由非严格锁文件降级安装生成，建议尽快在项目中同步更新并提交 `{lockfile_name}`）"
+                "⚠ 依赖与清单校验一致，跳过依赖安装（当前依赖由非严格锁文件降级安装生成，建议尽快在项目中同步更新并提交 `{lockfile_name}` 并恢复严格模式）"
             ),
         );
     } else {
         check_cancelled(cancel)?;
         cleanup_state.installing_deps = true;
-        let strict_lockfile_install = lock_path.exists();
-        let install_args: Vec<&str> = if package_manager == "npm" {
-            if strict_lockfile_install {
+        let mut used_fallback = false;
+
+        if strict_lockfile_install {
+            let install_args: Vec<&str> = if package_manager == "npm" {
                 vec!["ci"]
             } else {
-                vec!["install", "--no-audit", "--no-fund"]
-            }
-        } else if strict_lockfile_install {
-            vec!["install", "--frozen-lockfile"]
-        } else {
-            vec!["install"]
-        };
-        sink.log(
-            "system",
-            &format!(
-                "需要安装依赖（node_modules 存在={node_modules_exists}），执行 `{} {}`...",
-                package_manager,
-                install_args.join(" ")
-            ),
-        );
-        let (code, install_output) = run_pkg_command_with_capture(
-            &wt_dir,
-            package_manager,
-            &install_args,
-            effective_node_opts.as_deref(),
-            cancel,
-            sink,
-        )
-        .map_err(|e| (None, e))?;
-        check_cancelled(cancel)?;
-
-        let mut used_fallback = false;
-        if code != 0 {
-            if strict_lockfile_install
-                && is_lockfile_outdated_error(package_manager, &install_output)
-            {
-                let fb_args = fallback_install_args(package_manager);
-                sink.log(
-                    "warn",
-                    &format!(
-                        "⚠ 检测到 `{lockfile_name}` 与 `package.json` 不同步，严格安装失败（退出码 {code}），自动降级执行 `{} {}`（改动仅限隔离工作树，不影响本地仓库；建议后续在项目中重新安装并提交 `{lockfile_name}`）",
-                        package_manager,
-                        fb_args.join(" ")
-                    ),
-                );
-                let fb_code = run_pkg_command(
-                    &wt_dir,
+                vec!["install", "--frozen-lockfile"]
+            };
+            sink.log(
+                "system",
+                &format!(
+                    "需要安装依赖（node_modules 存在={node_modules_exists}），执行严格安装 `{} {}`...",
                     package_manager,
-                    &fb_args,
-                    effective_node_opts.as_deref(),
-                    cancel,
-                    sink,
-                )
-                .map_err(|e| (None, e))?;
-                check_cancelled(cancel)?;
-                if fb_code != 0 {
+                    install_args.join(" ")
+                ),
+            );
+            let (code, install_output) = run_pkg_command_with_capture(
+                &wt_dir,
+                package_manager,
+                &install_args,
+                effective_node_opts.as_deref(),
+                cancel,
+                sink,
+            )
+            .map_err(|e| (None, e))?;
+            check_cancelled(cancel)?;
+
+            if code != 0 {
+                if is_lockfile_outdated_error(package_manager, &install_output) {
+                    if allow_lockfile_fallback {
+                        let fb_args = fallback_install_args(package_manager);
+                        sink.log(
+                            "warn",
+                            &format!(
+                                "⚠ 检测到 `{lockfile_name}` 与 `package.json` 不同步，严格安装失败（退出码 {code}），已按显式开启的非严格降级模式执行 `{} {}`（改动仅限隔离工作树，不影响本地仓库；建议后续在项目中重新安装并提交 `{lockfile_name}`）",
+                                package_manager,
+                                fb_args.join(" ")
+                            ),
+                        );
+                        let fb_code = run_pkg_command(
+                            &wt_dir,
+                            package_manager,
+                            &fb_args,
+                            effective_node_opts.as_deref(),
+                            cancel,
+                            sink,
+                        )
+                        .map_err(|e| (None, e))?;
+                        check_cancelled(cancel)?;
+                        if fb_code != 0 {
+                            return Err((
+                                Some(fb_code),
+                                AppError::Build(format!("降级依赖安装失败，退出码 {fb_code}")),
+                            ));
+                        }
+                        used_fallback = true;
+                        sink.log(
+                            "warn",
+                            &format!(
+                                "⚠ 降级依赖安装已完成，将继续执行构建；请尽快同步提交 `{lockfile_name}` 以恢复严格锁定"
+                            ),
+                        );
+                    } else {
+                        let reason = format!(
+                            "严格锁文件校验失败：检测到 `{lockfile_name}` 与 `package.json` 不同步或配置不匹配（退出码 {code}）。请在仓库重新安装并提交最新 `{lockfile_name}`；如确需临时兼容，可显式开启「允许非严格锁文件降级」后重试"
+                        );
+                        sink.log("warn", &format!("⚠ {reason}"));
+                        return Err((
+                            Some(code),
+                            AppError::Build(format!("{LOCKFILE_STRICT_BLOCKED_CODE}: {reason}")),
+                        ));
+                    }
+                } else {
                     return Err((
-                        Some(fb_code),
-                        AppError::Build(format!("降级依赖安装失败，退出码 {fb_code}")),
+                        Some(code),
+                        AppError::Build(format!("依赖安装失败，退出码 {code}")),
                     ));
                 }
-                used_fallback = true;
-                sink.log(
-                    "warn",
-                    &format!(
-                        "⚠ 降级依赖安装已完成，将继续执行构建；请尽快同步提交 `{lockfile_name}` 以恢复严格锁定"
-                    ),
-                );
-            } else {
+            }
+        } else {
+            // Only reachable when `allow_lockfile_fallback` is explicitly true and commit has no lockfile
+            let fb_args = fallback_install_args(package_manager);
+            sink.log(
+                "warn",
+                &format!(
+                    "⚠ 当前 commit 未提交 `{lockfile_name}`，按显式开启的非严格降级模式执行 `{} {}`（改动仅限隔离工作树，存在依赖版本漂移风险；建议尽快在仓库提交 `{lockfile_name}`）",
+                    package_manager,
+                    fb_args.join(" ")
+                ),
+            );
+            let fb_code = run_pkg_command(
+                &wt_dir,
+                package_manager,
+                &fb_args,
+                effective_node_opts.as_deref(),
+                cancel,
+                sink,
+            )
+            .map_err(|e| (None, e))?;
+            check_cancelled(cancel)?;
+            if fb_code != 0 {
                 return Err((
-                    Some(code),
-                    AppError::Build(format!("依赖安装失败，退出码 {code}")),
+                    Some(fb_code),
+                    AppError::Build(format!("非严格依赖安装失败，退出码 {fb_code}")),
                 ));
             }
+            // Remove any untracked lockfile generated during non-strict install so future builds stay deterministic
+            let _ = clean_untracked_lockfiles(&wt_dir);
+            used_fallback = true;
+            sink.log(
+                "warn",
+                &format!(
+                    "⚠ 非严格依赖安装已完成，将继续执行构建；请尽快在项目中生成并提交 `{lockfile_name}` 以恢复严格锁定"
+                ),
+            );
         }
 
         let marker_to_write = if used_fallback {
@@ -839,22 +948,25 @@ fn execute_build_steps<S: LogSink>(
     Ok(artifact)
 }
 
-fn resolve_pkg_executable(pkg_mgr: &str) -> &'static str {
+pub fn resolve_pkg_executable(pkg_mgr: &str) -> String {
+    let base = if pkg_mgr == "npm" { "npm" } else { "pnpm" };
     #[cfg(windows)]
     {
-        if pkg_mgr == "npm" {
-            "npm.cmd"
-        } else {
-            "pnpm.cmd"
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for ext in ["exe", "cmd", "bat"] {
+                    let candidate = dir.join(format!("{base}.{ext}"));
+                    if candidate.is_file() {
+                        return candidate.to_string_lossy().to_string();
+                    }
+                }
+            }
         }
+        format!("{base}.cmd")
     }
     #[cfg(not(windows))]
     {
-        if pkg_mgr == "npm" {
-            "npm"
-        } else {
-            "pnpm"
-        }
+        base.to_string()
     }
 }
 
@@ -1227,7 +1339,7 @@ fn run_pkg_command_internal<S: LogSink>(
     }
 
     let bin = resolve_pkg_executable(pkg_mgr);
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     cmd.current_dir(cwd)
         .args(args)
         .stdout(Stdio::piped())
@@ -1510,7 +1622,11 @@ mod tests {
             }"#,
         )
         .unwrap();
-        std::fs::write(repo_dir.join("package-lock.json"), "{}").unwrap();
+        std::fs::write(
+            repo_dir.join("package-lock.json"),
+            r#"{"name":"demo-repo","lockfileVersion":3,"requires":true,"packages":{"":{"name":"demo-repo"}}}"#,
+        )
+        .unwrap();
         std::fs::create_dir_all(repo_dir.join("node_modules")).unwrap();
         init_git_repo(&repo_dir);
 
@@ -1531,6 +1647,7 @@ mod tests {
                 remote_name: "origin".into(),
                 package_manager: "npm".into(),
                 detected_package_manager: "npm".into(),
+                allow_lockfile_fallback: false,
                 default_branch: "master".into(),
                 branches: vec![],
                 environments: vec![
@@ -1582,6 +1699,7 @@ mod tests {
             "master",
             "tester",
             None,
+            None,
             |_, _| Ok(VecSink::new()),
         )
         .unwrap();
@@ -1602,6 +1720,7 @@ mod tests {
             "master",
             "master",
             "tester",
+            None,
             None,
             |_, _| Ok(VecSink::new()),
         );
@@ -1725,7 +1844,11 @@ npm error `npm ci` can only install packages when your package.json and package-
             }"#,
         )
         .unwrap();
-        std::fs::write(repo_dir.join("package-lock.json"), "{}").unwrap();
+        std::fs::write(
+            repo_dir.join("package-lock.json"),
+            r#"{"name":"cancel-demo","lockfileVersion":3,"requires":true,"packages":{"":{"name":"cancel-demo"}}}"#,
+        )
+        .unwrap();
         init_git_repo(&repo_dir);
 
         let data_dir = tmp.path().join("app-data");
@@ -1745,6 +1868,7 @@ npm error `npm ci` can only install packages when your package.json and package-
                 remote_name: "origin".into(),
                 package_manager: "npm".into(),
                 detected_package_manager: "npm".into(),
+                allow_lockfile_fallback: false,
                 default_branch: "master".into(),
                 branches: vec![],
                 environments: vec![EnvironmentInput {
@@ -1798,6 +1922,7 @@ npm error `npm ci` can only install packages when your package.json and package-
             "master",
             "master",
             "tester",
+            None,
             Some(&registry),
             move |_, _| {
                 Ok(Arc::new(CancelOnMarkerSink {
@@ -1819,5 +1944,155 @@ npm error `npm ci` can only install packages when your package.json and package-
 
         let wt_dir = paths.worktrees_dir.join(&proj.id);
         assert!(!wt_dir.join("dist").exists(), "partial dist/ should be cleaned up");
+    }
+
+    #[test]
+    fn strict_mode_blocks_missing_lockfile_cleans_untracked_leftover_and_allows_explicit_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("strict-demo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join(".gitignore"), "node_modules\npnpm-lock.yaml\npackage-lock.json\n")
+            .unwrap();
+        std::fs::write(
+            repo_dir.join("package.json"),
+            r#"{
+                "name": "strict-demo",
+                "scripts": {
+                    "build:207": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/index.html','<h1>ok</h1>');\""
+                }
+            }"#,
+        )
+        .unwrap();
+        init_git_repo(&repo_dir);
+
+        let data_dir = tmp.path().join("app-data");
+        let db = Database::open(&data_dir.join("fe.db")).unwrap();
+        let locks = TaskLocks::default();
+        let paths = BuildPaths {
+            worktrees_dir: data_dir.join("worktrees"),
+            artifacts_dir: data_dir.join("artifacts"),
+            logs_dir: data_dir.join("logs"),
+        };
+
+        let proj = db
+            .save_project_with_envs(SaveProjectWithEnvsInput {
+                id: None,
+                name: "strict-demo".into(),
+                repo_path: repo_dir.to_string_lossy().to_string(),
+                remote_name: "origin".into(),
+                package_manager: "npm".into(),
+                detected_package_manager: "npm".into(),
+                allow_lockfile_fallback: false,
+                default_branch: "master".into(),
+                branches: vec![],
+                environments: vec![EnvironmentInput {
+                    id: None,
+                    script_name: "build:207".into(),
+                    display_name: "207".into(),
+                    is_prod: false,
+                    out_dir: "dist".into(),
+                    default_branch: None,
+                    server_id: None,
+                    remote_dir: None,
+                    health_check_url: None,
+                    enabled: true,
+                    sort_order: 0,
+                }],
+            })
+            .unwrap();
+        assert!(!proj.allow_lockfile_fallback);
+        let env = db.list_environments(&proj.id).unwrap().pop().unwrap();
+
+        // 1. Default strict mode blocks when commit has no tracked lockfile
+        let blocked = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env.id,
+            "master",
+            "master",
+            "tester",
+            None,
+            None,
+            |_, _| Ok(VecSink::new()),
+        )
+        .expect_err("expected strict mode to block missing lockfile");
+        assert!(
+            blocked.to_string().contains(LOCKFILE_STRICT_BLOCKED_CODE),
+            "unexpected error: {blocked}"
+        );
+
+        // 2. Even if an ignored/untracked lockfile is left in the worktree, strict mode cleans it and still blocks
+        let wt_dir = paths.worktrees_dir.join(&proj.id);
+        std::fs::write(
+            wt_dir.join("package-lock.json"),
+            r#"{"name":"strict-demo","lockfileVersion":3,"requires":true,"packages":{"":{"name":"strict-demo"}}}"#,
+        )
+        .unwrap();
+        let blocked_again = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env.id,
+            "master",
+            "master",
+            "tester",
+            None,
+            None,
+            |_, _| Ok(VecSink::new()),
+        )
+        .expect_err("expected untracked leftover lockfile to be cleaned and blocked");
+        assert!(blocked_again.to_string().contains(LOCKFILE_STRICT_BLOCKED_CODE));
+        assert!(
+            !wt_dir.join("package-lock.json").exists(),
+            "untracked leftover lockfile must be deleted"
+        );
+
+        // 3. Explicit one-shot fallback override succeeds, writes |fallback marker, and leaves no untracked lockfile
+        let (_task, art) = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env.id,
+            "master",
+            "master",
+            "tester",
+            Some(true),
+            None,
+            |_, _| Ok(VecSink::new()),
+        )
+        .expect("expected explicit fallback override to build");
+        assert_eq!(art.file_count, 1);
+        let marker = std::fs::read_to_string(wt_dir.join(".fe-packing-lockhash")).unwrap();
+        assert!(
+            marker.ends_with("|fallback"),
+            "missing-lockfile fallback must write |fallback marker, got: {marker}"
+        );
+        assert!(
+            !wt_dir.join("package-lock.json").exists(),
+            "untracked lockfile generated during fallback install must be cleaned"
+        );
+
+        // 4. Subsequent build with default strict mode (None) must NOT reuse fallback cache and must block again
+        let blocked_after_fallback = run_build_task(
+            &db,
+            &locks,
+            &paths,
+            &proj.id,
+            &env.id,
+            "master",
+            "master",
+            "tester",
+            None,
+            None,
+            |_, _| Ok(VecSink::new()),
+        )
+        .expect_err("expected strict mode to refuse fallback-installed node_modules when lockfile is missing");
+        assert!(blocked_after_fallback
+            .to_string()
+            .contains(LOCKFILE_STRICT_BLOCKED_CODE));
     }
 }

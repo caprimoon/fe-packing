@@ -181,6 +181,7 @@ impl Database {
                 remote_name TEXT NOT NULL DEFAULT 'origin',
                 package_manager TEXT NOT NULL DEFAULT 'pnpm',
                 detected_package_manager TEXT NOT NULL DEFAULT 'pnpm',
+                allow_lockfile_fallback INTEGER NOT NULL DEFAULT 0,
                 default_branch TEXT NOT NULL DEFAULT 'master',
                 last_branches_json TEXT NOT NULL DEFAULT '[]',
                 last_fetched_at TEXT,
@@ -286,19 +287,21 @@ impl Database {
         if !has_env_default_branch {
             conn.execute("ALTER TABLE environments ADD COLUMN default_branch TEXT", [])?;
         }
-        let (has_proj_pinned, has_proj_pinned_at) = {
+        let (has_proj_pinned, has_proj_pinned_at, has_proj_allow_lockfile_fallback) = {
             let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
             let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
             let mut pinned = false;
             let mut pinned_at = false;
+            let mut allow_lockfile_fallback = false;
             for c in cols {
                 match c?.as_str() {
                     "pinned" => pinned = true,
                     "pinned_at" => pinned_at = true,
+                    "allow_lockfile_fallback" => allow_lockfile_fallback = true,
                     _ => {}
                 }
             }
-            (pinned, pinned_at)
+            (pinned, pinned_at, allow_lockfile_fallback)
         };
         if !has_proj_pinned {
             conn.execute(
@@ -308,6 +311,12 @@ impl Database {
         }
         if !has_proj_pinned_at {
             conn.execute("ALTER TABLE projects ADD COLUMN pinned_at TEXT", [])?;
+        }
+        if !has_proj_allow_lockfile_fallback {
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN allow_lockfile_fallback INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -781,7 +790,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, name, repo_path, remote_name, package_manager, detected_package_manager,
                     default_branch, last_branches_json, last_fetched_at, created_at, updated_at,
-                    pinned, pinned_at
+                    pinned, pinned_at, allow_lockfile_fallback
              FROM projects ORDER BY pinned DESC, pinned_at DESC, updated_at DESC, name ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -802,6 +811,7 @@ impl Database {
                 remote_name: row.get(3)?,
                 package_manager: row.get(4)?,
                 detected_package_manager: row.get(5)?,
+                allow_lockfile_fallback: row.get::<_, i64>(13)? != 0,
                 default_branch: row.get(6)?,
                 last_branches,
                 last_fetched_at: row.get(8)?,
@@ -823,7 +833,7 @@ impl Database {
         conn.query_row(
             "SELECT id, name, repo_path, remote_name, package_manager, detected_package_manager,
                     default_branch, last_branches_json, last_fetched_at, created_at, updated_at,
-                    pinned, pinned_at
+                    pinned, pinned_at, allow_lockfile_fallback
              FROM projects WHERE id = ?1",
             params![project_id],
             |row| {
@@ -844,6 +854,7 @@ impl Database {
                     remote_name: row.get(3)?,
                     package_manager: row.get(4)?,
                     detected_package_manager: row.get(5)?,
+                    allow_lockfile_fallback: row.get::<_, i64>(13)? != 0,
                     default_branch: row.get(6)?,
                     last_branches,
                     last_fetched_at: row.get(8)?,
@@ -873,6 +884,25 @@ impl Database {
                     params![project_id],
                 )?
             }
+        };
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("未找到项目 `{project_id}`")));
+        }
+        self.get_project(project_id)
+    }
+
+    pub fn set_project_lockfile_fallback(
+        &self,
+        project_id: &str,
+        allow: bool,
+    ) -> AppResult<ProjectRecord> {
+        let now = Utc::now().to_rfc3339();
+        let affected = {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "UPDATE projects SET allow_lockfile_fallback = ?1, updated_at = ?2 WHERE id = ?3",
+                params![if allow { 1 } else { 0 }, now, project_id],
+            )?
         };
         if affected == 0 {
             return Err(AppError::NotFound(format!("未找到项目 `{project_id}`")));
@@ -922,14 +952,16 @@ impl Database {
         tx.execute(
             "INSERT INTO projects (
                 id, name, repo_path, remote_name, package_manager, detected_package_manager,
-                default_branch, last_branches_json, last_fetched_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9)
+                allow_lockfile_fallback, default_branch, last_branches_json, last_fetched_at,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 repo_path = excluded.repo_path,
                 remote_name = excluded.remote_name,
                 package_manager = excluded.package_manager,
                 detected_package_manager = excluded.detected_package_manager,
+                allow_lockfile_fallback = excluded.allow_lockfile_fallback,
                 default_branch = excluded.default_branch,
                 last_branches_json = CASE
                     WHEN json_array_length(excluded.last_branches_json) > 0 THEN excluded.last_branches_json
@@ -943,6 +975,7 @@ impl Database {
                 input.remote_name.trim(),
                 pkg_mgr,
                 detected_pkg_mgr,
+                if input.allow_lockfile_fallback { 1 } else { 0 },
                 input.default_branch.trim(),
                 branches_json,
                 now
@@ -2029,6 +2062,7 @@ impl Database {
                 remote_name: p.remote_name,
                 package_manager: p.package_manager,
                 detected_package_manager: p.detected_package_manager,
+                allow_lockfile_fallback: p.allow_lockfile_fallback,
                 default_branch: p.default_branch,
             });
         }
@@ -2234,15 +2268,17 @@ impl Database {
                         remote_name = ?3,
                         package_manager = ?4,
                         detected_package_manager = ?5,
-                        default_branch = ?6,
-                        updated_at = ?7
-                     WHERE id = ?8",
+                        allow_lockfile_fallback = ?6,
+                        default_branch = ?7,
+                        updated_at = ?8
+                     WHERE id = ?9",
                     params![
                         trimmed_name,
                         next_repo_path,
                         p.remote_name,
                         p.package_manager,
                         p.detected_package_manager,
+                        if p.allow_lockfile_fallback { 1 } else { 0 },
                         p.default_branch,
                         now,
                         existing_id
@@ -2273,8 +2309,8 @@ impl Database {
                 tx.execute(
                     "INSERT INTO projects (
                         id, name, repo_path, remote_name, package_manager, detected_package_manager,
-                        default_branch, last_branches_json, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, ?8)",
+                        allow_lockfile_fallback, default_branch, last_branches_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', ?9, ?9)",
                     params![
                         target_project_id,
                         trimmed_name,
@@ -2282,6 +2318,7 @@ impl Database {
                         p.remote_name,
                         p.package_manager,
                         p.detected_package_manager,
+                        if p.allow_lockfile_fallback { 1 } else { 0 },
                         p.default_branch,
                         now
                     ],
@@ -2485,6 +2522,7 @@ mod tests {
                 remote_name: "origin".into(),
                 package_manager: "pnpm".into(),
                 detected_package_manager: "pnpm".into(),
+                allow_lockfile_fallback: false,
                 default_branch: "master".into(),
                 branches: vec![],
                 environments: vec![EnvironmentInput {
@@ -2555,6 +2593,7 @@ mod tests {
             remote_name: "origin".into(),
             package_manager: "pnpm".into(),
             detected_package_manager: "pnpm".into(),
+            allow_lockfile_fallback: false,
             default_branch: "master".into(),
             branches: vec![],
             environments: vec![EnvironmentInput {
@@ -2607,6 +2646,7 @@ mod tests {
                 remote_name: "origin".into(),
                 package_manager: "pnpm".into(),
                 detected_package_manager: "pnpm".into(),
+                allow_lockfile_fallback: false,
                 default_branch: "master".into(),
                 branches: vec![],
                 environments: vec![],
@@ -2644,6 +2684,7 @@ mod tests {
                 remote_name: "origin".into(),
                 package_manager: "pnpm".into(),
                 detected_package_manager: "pnpm".into(),
+                allow_lockfile_fallback: false,
                 default_branch: "master".into(),
                 branches: vec![],
                 environments: vec![EnvironmentInput {
@@ -2936,5 +2977,13 @@ mod tests {
             after_unpin.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["p3", "p1", "p2"]
         );
+
+        // Verify allow_lockfile_fallback defaults to false after migrating legacy DB and toggles cleanly
+        assert!(!after_unpin[0].allow_lockfile_fallback);
+        let enabled = db.set_project_lockfile_fallback("p1", true).unwrap();
+        assert!(enabled.allow_lockfile_fallback);
+        assert!(db.get_project("p1").unwrap().allow_lockfile_fallback);
+        let disabled = db.set_project_lockfile_fallback("p1", false).unwrap();
+        assert!(!disabled.allow_lockfile_fallback);
     }
 }

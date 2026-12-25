@@ -48,6 +48,42 @@ pub fn is_git_repo(repo_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub const KNOWN_LOCKFILES: &[&str] = &["pnpm-lock.yaml", "package-lock.json", "yarn.lock"];
+
+pub fn list_tracked_lockfiles(repo_path: &Path) -> Vec<String> {
+    let Ok(out) = run_git(
+        repo_path,
+        &["ls-files", "--", "pnpm-lock.yaml", "package-lock.json", "yarn.lock"],
+    ) else {
+        return Vec::new();
+    };
+    let tracked_set: std::collections::HashSet<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    KNOWN_LOCKFILES
+        .iter()
+        .filter(|lf| tracked_set.contains(**lf))
+        .map(|lf| (*lf).to_string())
+        .collect()
+}
+
+pub fn clean_untracked_lockfiles(wt_dir: &Path) -> Vec<String> {
+    let tracked = list_tracked_lockfiles(wt_dir);
+    let mut removed = Vec::new();
+    for lf in KNOWN_LOCKFILES {
+        if tracked.iter().any(|t| t == lf) {
+            continue;
+        }
+        let path = wt_dir.join(lf);
+        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed.push((*lf).to_string());
+        }
+    }
+    removed
+}
+
 pub fn list_remotes(repo_path: &Path) -> Vec<String> {
     match run_git(repo_path, &["remote"]) {
         Ok(out) => out
@@ -280,6 +316,9 @@ pub fn prepare_isolated_worktree(
                 &wt_dir,
                 &["clean", "-fd", "-e", "node_modules", "-e", ".fe-packing-lockhash"],
             )?;
+            // Also remove ignored/untracked lockfiles (e.g. leftover pnpm-lock.yaml from an earlier
+            // non-strict install) so `lock_path.exists()` reflects only the checked-out commit.
+            let _ = clean_untracked_lockfiles(&wt_dir);
             return Ok(wt_dir);
         } else {
             std::fs::remove_dir_all(&wt_dir)?;
